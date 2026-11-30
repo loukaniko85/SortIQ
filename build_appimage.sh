@@ -261,6 +261,11 @@ cd "${SCRIPT_DIR}"
 APPIMAGETOOL="${TOOL_DIR}/squashfs-root/AppRun"
 [ -x "${APPIMAGETOOL}" ] || { echo "ERROR: appimagetool extraction failed"; rm -rf "${TOOL_DIR}"; exit 1; }
 
+# The extracted Python AppImage and pip-installed packages contain 0700 dirs.
+# appimagetool rejects those (other users would get "Permission denied" at
+# runtime), so make everything world-readable/executable before packaging.
+chmod -R a+rX "${APP_DIR}"
+
 # `set -e` would otherwise abort before BUILD_EXIT is captured. Run the tool in
 # an `if` so a failure is recorded and reported with a useful error message.
 if ARCH="${ARCH}" "${APPIMAGETOOL}" "${APP_DIR}" "${OUTPUT}" 2>&1; then
