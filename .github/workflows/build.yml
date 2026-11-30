@@ -149,9 +149,11 @@ jobs:
   # ── macOS ───────────────────────────────────────────────────────────────────
   macos:
     name: Build macOS DMG
-    # macos-14 is Apple Silicon (arm64). Produces arm64-native app;
-    # Rosetta 2 runs it transparently on Intel Macs.
-    runs-on: macos-14
+    # macos-15 is an Apple Silicon (arm64) runner and produces an arm64-native
+    # app. macos-14 was retired by GitHub on 2026-11-02 and can no longer be
+    # used. Intel Macs cannot run this arm64 artifact (Rosetta 2 translates
+    # x86_64 apps on Apple Silicon, not the other way round).
+    runs-on: macos-15
     permissions:
       contents: write      # softprops/action-gh-release uploads assets
     steps:
