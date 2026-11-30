@@ -63,8 +63,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mediainfo \
     # ── Network / TLS ─────────────────────────────────────────────
     ca-certificates \
+    # ── X11 auth — lets Xvfb/x11vnc use an xauth cookie instead of -ac ──
+    xauth \
     # ── Process management ─────────────────────────────────────────
     procps \
+    # ── useradd/groupadd for the unprivileged runtime user ─────────
+    passwd \
     && rm -rf /var/lib/apt/lists/* \
     && fc-cache -fv
 
@@ -79,12 +83,27 @@ COPY core/      ./core/
 COPY api/       ./api/
 COPY assets/    ./assets/
 COPY main.py    ./
+COPY VERSION    ./
 COPY cli.py     ./
 COPY config.py  ./
 
 # ── Startup script ────────────────────────────────────────────────────────────
 COPY docker-entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
+
+# ── Runtime user ──────────────────────────────────────────────────────────────
+# Everything runs as the unprivileged ``sortiq`` user. A compromised GUI (Qt) or
+# REST endpoint therefore cannot write to the image, install packages or grab
+# capabilities it was not started with.
+RUN useradd --create-home --uid 1000 --shell /bin/bash sortiq \
+    && mkdir -p /home/sortiq/.sortiq /home/sortiq/.vnc /media /tmp/.X11-unix \
+    && chown -R sortiq:sortiq /home/sortiq /media /entrypoint.sh \
+    && chmod 1777 /tmp/.X11-unix \
+    && chmod 0700 /home/sortiq/.sortiq /home/sortiq/.vnc
+
+# /app stays owned by root and readable: the runtime user must not be able to
+# rewrite the application code. Python then simply skips writing bytecode.
+ENV PYTHONDONTWRITEBYTECODE=1
 
 # ── Runtime environment ───────────────────────────────────────────────────────
 # Xvfb will start on display :1 — the entrypoint sets DISPLAY before launching Qt
@@ -98,20 +117,33 @@ ENV QT_X11_NO_MITSHM=1
 ENV LIBGL_ALWAYS_SOFTWARE=1
 ENV NO_AT_BRIDGE=1
 
+# Settings/history/presets live in the (unprivileged) user's home.
+ENV HOME=/home/sortiq
+ENV XDG_CONFIG_HOME=/home/sortiq/.config
+ENV XDG_CACHE_HOME=/home/sortiq/.cache
+ENV XDG_DATA_HOME=/home/sortiq/.local/share
+
 # API keys are NOT set here — pass them at runtime via docker run -e or compose.
 # Setting secret values in ENV/ARG triggers Docker's secret scanner and is
 # a security anti-pattern. Keys are stored in ~/.sortiq/settings.json instead.
 # Example:  docker run -e TMDB_API_KEY=your_key ...
+#
+# Authentication is ON by default: the entrypoint generates a random
+# SORTIQ_API_KEY on first start and prints it once to the container log.
+# Only an explicit SORTIQ_AUTH_DISABLED=1 turns it off (trusted networks only).
 ENV API_PORT=8060
 ENV API_HOST=0.0.0.0
 ENV RUNNING_IN_DOCKER=1
 
 # ── Volumes ───────────────────────────────────────────────────────────────────
-VOLUME ["/root/.sortiq"]
+VOLUME ["/home/sortiq/.sortiq"]
 VOLUME ["/media"]
 
 # ── noVNC web port ────────────────────────────────────────────────────────────
 EXPOSE 6080
 EXPOSE 8060
+
+USER sortiq
+WORKDIR /app
 
 ENTRYPOINT ["/entrypoint.sh"]

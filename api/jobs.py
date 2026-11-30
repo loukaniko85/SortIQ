@@ -10,10 +10,12 @@ import json
 import shutil
 import threading
 import uuid
-import requests as _requests
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional, List
+
+from fastapi import HTTPException
 
 from .models import (
     JobRequest, JobSummary, JobDetail, JobStatus, JobProgress,
@@ -23,10 +25,22 @@ from .models import (
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core.paths import build_destination  # noqa: E402
+from .security import (  # noqa: E402
+    allowed_roots,
+    is_within,
+    safe_post,
+    validate_destination,
+    validate_path,
+)
+
 MEDIA_EXTENSIONS = frozenset({
     ".mp4", ".mkv", ".avi", ".mov", ".m4v",
     ".mpg", ".mpeg", ".flv", ".wmv",
 })
+
+#: Hard cap on how many files a single job may touch after directory expansion.
+MAX_EXPANDED_FILES = 5000
 
 
 def _utcnow() -> datetime:
@@ -161,20 +175,31 @@ class JobQueue:
             artwork_dl = ArtworkDownloader() if job.request.download_artwork else None
             meta_wr    = MetadataWriter()    if job.request.write_metadata   else None
 
-            files = _expand_paths(job.request.files)
-            with job._lock:
-                job.progress = JobProgress(current=0, total=len(files), percent=0.0)
-            job._log(f"Starting — {len(files)} file(s)")
+            roots    = allowed_roots()
+            out_base = (validate_path(job.request.output_dir, label="output_dir")
+                        if job.request.output_dir else None)
 
-            for i, fp in enumerate(files):
+            files = _expand_paths(job.request.files, log=job._log)
+            total = len(files)
+            with job._lock:
+                job.progress = JobProgress(current=0, total=total, percent=0.0)
+            job._log(f"Starting — {total} file(s)")
+
+            processed = 0
+
+            def _tick(current_file: str = ""):
+                nonlocal processed
+                processed += 1
+                with job._lock:
+                    job.progress.current      = processed
+                    job.progress.percent      = round(processed / max(total, 1) * 100, 1)
+                    job.progress.current_file = current_file
+
+            # ── Phase 1: plan every destination before touching the disk ────
+            plan: List[tuple] = []            # (source, match_info, destination)
+            for fp in files:
                 if job._cancelled:
                     break
-
-                with job._lock:
-                    job.progress.current      = i + 1
-                    job.progress.percent      = round((i + 1) / max(len(files), 1) * 100, 1)
-                    job.progress.current_file = os.path.basename(fp)
-
                 try:
                     # FIX: pass data_source.value (string) not the enum object
                     mi = matcher.match_file(
@@ -190,28 +215,84 @@ class JobQueue:
                         ))
                         with job._lock:
                             job.error_count += 1
+                        _tick(os.path.basename(fp))
                         continue
 
                     new_name  = renamer.generate_new_name(fp, mi, job.request.naming_scheme)
-                    dest_base = Path(job.request.output_dir) if job.request.output_dir else Path(fp).parent
-                    dest      = dest_base / new_name
-                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest_base = out_base if out_base is not None else Path(fp).parent
+                    # build_destination sanitises components, rejects absolute
+                    # paths/traversal and validates membership of the roots.
+                    dest = build_destination(dest_base, new_name, roots)
+                    dest = validate_destination(dest, label="destination")
+                except Exception as exc:
+                    job._log(f"✗  Invalid destination: {os.path.basename(fp)} — {exc}")
+                    job.results.append(RenameResult(
+                        original=fp, success=False,
+                        dry_run=job.request.dry_run, error=str(exc),
+                    ))
+                    with job._lock:
+                        job.error_count += 1
+                    _tick(os.path.basename(fp))
+                    continue
+                plan.append((fp, mi, dest))
 
-                    if dest.exists() and dest != Path(fp) and not job.request.overwrite:
-                        job._log(f"⚠  Conflict: {dest.name}")
-                        job.results.append(RenameResult(
-                            original=fp, destination=str(dest),
-                            success=False, dry_run=job.request.dry_run, conflict=True,
-                        ))
-                        with job._lock:
-                            job.conflict_count += 1
-                        continue
+            source_paths = {str(Path(fp).resolve()) for fp in files}
+            dest_counts  = Counter(str(dest) for _, _, dest in plan)
+            collisions   = {d for d, n in dest_counts.items() if n > 1}
 
-                    if not job.request.dry_run:
+            # ── Phase 2: execute ────────────────────────────────────────────
+            for fp, mi, dest in plan:
+                if job._cancelled:
+                    break
+
+                key = str(dest)
+                src = Path(fp)
+
+                if key in collisions:
+                    job._log(f"⚠  Two files map to {dest.name} — skipped")
+                    job.results.append(RenameResult(
+                        original=fp, destination=key, success=False,
+                        dry_run=job.request.dry_run, conflict=True,
+                        error="Multiple files map to the same destination",
+                    ))
+                    with job._lock:
+                        job.conflict_count += 1
+                    _tick(src.name)
+                    continue
+
+                if key != str(src.resolve()) and key in source_paths:
+                    job._log(f"⚠  Destination is another source file — skipped: {dest.name}")
+                    job.results.append(RenameResult(
+                        original=fp, destination=key, success=False,
+                        dry_run=job.request.dry_run, conflict=True,
+                        error="Destination is another source file in this batch",
+                    ))
+                    with job._lock:
+                        job.conflict_count += 1
+                    _tick(src.name)
+                    continue
+
+                if dest.exists() and dest != src and not job.request.overwrite:
+                    job._log(f"⚠  Conflict: {dest.name}")
+                    job.results.append(RenameResult(
+                        original=fp, destination=key,
+                        success=False, dry_run=job.request.dry_run, conflict=True,
+                    ))
+                    with job._lock:
+                        job.conflict_count += 1
+                    _tick(src.name)
+                    continue
+
+                try:
+                    if not job.request.dry_run and dest != src:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        # Re-resolve right before writing: a symlinked parent
+                        # must not be able to move the file out of the roots.
+                        dest = validate_destination(dest, label="destination")
                         if job.request.operation == FileOperation.COPY:
-                            shutil.copy2(fp, str(dest))
+                            shutil.copy2(str(src), str(dest))
                         else:
-                            shutil.move(fp, str(dest))
+                            shutil.move(str(src), str(dest))
 
                         if artwork_dl:
                             try:
@@ -245,8 +326,10 @@ class JobQueue:
                     with job._lock:
                         job.error_count += 1
 
+                _tick(src.name)
+
             with job._lock:
-                job.progress.current = len(files)
+                job.progress.current = total
                 job.progress.percent = 100.0
                 job.status = JobStatus.CANCELLED if job._cancelled else JobStatus.COMPLETED
             job._log(
@@ -271,25 +354,66 @@ queue = JobQueue()
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _expand_paths(paths: List[str]) -> List[str]:
-    """Expand directory paths to individual media files; pass files through."""
-    result = []
-    for p in paths:
-        path = Path(p)
+def _expand_paths(paths: List[str], log=None) -> List[str]:
+    """Expand directory paths to individual media files; validate file paths.
+
+    Every entry (and every file found by the expansion) must resolve to an
+    existing regular file inside one of the allowed roots; anything else is
+    skipped and reported through *log*.
+    """
+    roots = allowed_roots()
+    result: List[str] = []
+    seen: set = set()
+
+    def _add(candidate: Path) -> bool:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return True
+        if not resolved.is_file():
+            return True
+        if resolved.suffix.lower() not in MEDIA_EXTENSIONS:
+            return True
+        if not any(is_within(resolved, root) for root in roots):
+            return True
+        key = str(resolved)
+        if key in seen:
+            return True
+        if len(result) >= MAX_EXPANDED_FILES:
+            return False
+        seen.add(key)
+        result.append(key)
+        return True
+
+    for raw in paths:
+        try:
+            path = validate_path(raw, must_exist=True, label="file")
+        except HTTPException as exc:
+            if log:
+                log(f"✗  Skipping {raw}: {exc.detail}")
+            continue
+
         if path.is_dir():
-            result.extend(
-                str(f)
-                for f in sorted(path.rglob("*"))
-                if f.is_file() and f.suffix.lower() in MEDIA_EXTENSIONS
-            )
-        elif path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
-            result.append(str(path))
+            for candidate in sorted(path.rglob("*")):
+                if not _add(candidate):
+                    if log:
+                        log(f"!  File limit ({MAX_EXPANDED_FILES}) reached — "
+                            f"ignoring the rest of {path}")
+                    return result
+        elif path.is_file():
+            _add(path)
+        else:
+            if log:
+                log(f"✗  Not a regular file: {raw}")
+
     return result
 
 
 def _fire_webhook(job: Job):
     try:
         payload = job.to_summary().model_dump(mode="json")
-        _requests.post(job.request.webhook_url, json=payload, timeout=10)
+        # safe_post re-validates the URL (and its resolved addresses) right
+        # before the request and refuses to follow redirects.
+        safe_post(job.request.webhook_url, json=payload, timeout=10)
     except Exception as exc:
         job._log(f"Webhook failed: {exc}")

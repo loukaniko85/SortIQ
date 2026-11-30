@@ -3,10 +3,33 @@ Pydantic models for SortIQ API request/response schemas.
 """
 
 from __future__ import annotations
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Annotated
 from enum import Enum
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
+
+# ── Shared input limits ───────────────────────────────────────────────────────
+# Every field that ends up as a filesystem path or a shell-adjacent string is
+# length-bounded, and every list is item-capped. This keeps a single request
+# from exhausting memory or the filesystem (a million-entry file list, a
+# 10 MB "filename", …) before any validation code gets to run.
+
+MAX_PATH_LEN     = 4096          # POSIX PATH_MAX
+MAX_BATCH_FILES  = 1000          # files per request
+MAX_SCHEME_LEN   = 512
+MAX_LANGUAGE_LEN = 16
+MAX_QUERY_LEN    = 256
+MAX_FILENAME_LEN = 1024
+MAX_URL_LEN      = 2048
+MAX_EXTENSIONS   = 100
+MAX_PATTERNS     = 100
+MAX_PATTERN_LEN  = 512
+
+#: A path-like string: non-empty and no longer than PATH_MAX.
+PathStr = Annotated[str, StringConstraints(min_length=1, max_length=MAX_PATH_LEN)]
+
+#: A naming scheme / pattern string.
+SchemeStr = Annotated[str, StringConstraints(min_length=1, max_length=MAX_SCHEME_LEN)]
 
 
 # ── Enums ─────────────────────────────────────────────────────────────────────
@@ -41,10 +64,12 @@ class WatcherStatus(str, Enum):
 # ── Match models ──────────────────────────────────────────────────────────────
 
 class MatchRequest(BaseModel):
-    files:              List[str]        = Field(..., description="Absolute paths to media files")
+    files:              List[PathStr]    = Field(..., min_length=1,
+                                                 max_length=MAX_BATCH_FILES,
+                                                 description="Absolute paths to media files")
     data_source:        DataSource       = Field(DataSource.TMDB)
-    naming_scheme:      str              = Field("{n} ({y})")
-    language:           str              = Field("en")
+    naming_scheme:      str              = Field("{n} ({y})", max_length=MAX_SCHEME_LEN)
+    language:           str              = Field("en", max_length=MAX_LANGUAGE_LEN)
     extract_media_info: bool             = Field(True)
     model_config = {"json_schema_extra": {"example": {
         "files": ["/media/Movies/Inception.2010.1080p.mkv"],
@@ -84,15 +109,16 @@ class MatchResponse(BaseModel):
 # ── Rename models ─────────────────────────────────────────────────────────────
 
 class RenameRequest(BaseModel):
-    files:              List[str]        = Field(...)
+    files:              List[PathStr]    = Field(..., min_length=1,
+                                                 max_length=MAX_BATCH_FILES)
     data_source:        DataSource       = Field(DataSource.TMDB)
-    naming_scheme:      str              = Field("{n} ({y})")
-    output_dir:         Optional[str]    = Field(None)
+    naming_scheme:      str              = Field("{n} ({y})", max_length=MAX_SCHEME_LEN)
+    output_dir:         Optional[str]    = Field(None, max_length=MAX_PATH_LEN)
     operation:          FileOperation    = Field(FileOperation.MOVE)
     dry_run:            bool             = Field(False)
     download_artwork:   bool             = Field(False)
     write_metadata:     bool             = Field(False)
-    language:           str              = Field("en")
+    language:           str              = Field("en", max_length=MAX_LANGUAGE_LEN)
     overwrite:          bool             = Field(False)
     model_config = {"json_schema_extra": {"example": {
         "files": ["/media/Movies/Inception.2010.1080p.mkv"],
@@ -123,18 +149,19 @@ class RenameResponse(BaseModel):
 
 class AutoRenameRequest(BaseModel):
     """Scan a directory, match all media files, and rename them in one shot."""
-    directory:          str
+    directory:          str              = Field(..., min_length=1, max_length=MAX_PATH_LEN)
     recursive:          bool             = True
     data_source:        DataSource       = DataSource.TMDB
-    naming_scheme:      str              = "{n} ({y})"
-    output_dir:         Optional[str]    = None
+    naming_scheme:      str              = Field("{n} ({y})", max_length=MAX_SCHEME_LEN)
+    output_dir:         Optional[str]    = Field(None, max_length=MAX_PATH_LEN)
     operation:          FileOperation    = FileOperation.MOVE
     dry_run:            bool             = False
     download_artwork:   bool             = False
     write_metadata:     bool             = False
     overwrite:          bool             = False
     extensions:         List[str]        = Field(
-        default=[".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".flv", ".wmv"]
+        default=[".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".flv", ".wmv"],
+        max_length=MAX_EXTENSIONS,
     )
     model_config = {"json_schema_extra": {"example": {
         "directory": "/media/Downloads", "naming_scheme": "{n} ({y})",
@@ -145,17 +172,19 @@ class AutoRenameRequest(BaseModel):
 # ── Job models ────────────────────────────────────────────────────────────────
 
 class JobRequest(BaseModel):
-    files:              List[str]
+    files:              List[PathStr]    = Field(..., min_length=1,
+                                                 max_length=MAX_BATCH_FILES)
     data_source:        DataSource       = DataSource.TMDB
-    naming_scheme:      str              = "{n} ({y})"
-    output_dir:         Optional[str]    = None
+    naming_scheme:      str              = Field("{n} ({y})", max_length=MAX_SCHEME_LEN)
+    output_dir:         Optional[str]    = Field(None, max_length=MAX_PATH_LEN)
     operation:          FileOperation    = FileOperation.MOVE
     dry_run:            bool             = False
     download_artwork:   bool             = False
     write_metadata:     bool             = False
-    language:           str              = "en"
+    language:           str              = Field("en", max_length=MAX_LANGUAGE_LEN)
     overwrite:          bool             = False
-    webhook_url:        Optional[str]    = Field(None, description="POST callback on completion")
+    webhook_url:        Optional[str]    = Field(None, max_length=MAX_URL_LEN,
+                                                 description="POST callback on completion")
     model_config = {"json_schema_extra": {"example": {
         "files": ["/media/Downloads/"],
         "naming_scheme": "{n} ({y})", "output_dir": "/media/Movies",
@@ -191,10 +220,11 @@ class JobDetail(JobSummary):
 # ── Search models ─────────────────────────────────────────────────────────────
 
 class SearchRequest(BaseModel):
-    query:          str                  = Field(..., min_length=1)
-    year:           Optional[int]        = None
-    type:           Optional[str]        = Field(None, description="'movie' or 'tv'")
-    language:       str                  = "en"
+    query:          str                  = Field(..., min_length=1, max_length=MAX_QUERY_LEN)
+    year:           Optional[int]        = Field(None, ge=1888, le=2100)
+    type:           Optional[str]        = Field(None, description="'movie' or 'tv'",
+                                                 max_length=16)
+    language:       str                  = Field("en", max_length=MAX_LANGUAGE_LEN)
     model_config = {"json_schema_extra": {"example": {"query": "Inception", "year": 2010, "type": "movie"}}}
 
 class SearchResult(BaseModel):
@@ -213,7 +243,7 @@ class SearchResponse(BaseModel):
 # ── Parse model ───────────────────────────────────────────────────────────────
 
 class ParseRequest(BaseModel):
-    filename:       str
+    filename:       str = Field(..., min_length=1, max_length=MAX_FILENAME_LEN)
     model_config = {"json_schema_extra": {"example": {"filename": "Breaking.Bad.S01E01.1080p.mkv"}}}
 
 class ParseResponse(BaseModel):
@@ -228,7 +258,7 @@ class ParseResponse(BaseModel):
 # ── Checksum models ───────────────────────────────────────────────────────────
 
 class ChecksumRequest(BaseModel):
-    files:          List[str]
+    files:          List[PathStr]   = Field(..., min_length=1, max_length=MAX_BATCH_FILES)
     algorithm:      ChecksumAlgorithm   = ChecksumAlgorithm.SHA256
     save_sfv:       bool                = False
 
@@ -247,10 +277,11 @@ class ChecksumResponse(BaseModel):
 # ── Scan model ────────────────────────────────────────────────────────────────
 
 class ScanRequest(BaseModel):
-    directory:      str
+    directory:      str                 = Field(..., min_length=1, max_length=MAX_PATH_LEN)
     recursive:      bool                = True
     extensions:     List[str]           = Field(
-        default=[".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".flv", ".wmv"]
+        default=[".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".flv", ".wmv"],
+        max_length=MAX_EXTENSIONS,
     )
 
 class ScanResponse(BaseModel):
@@ -275,6 +306,7 @@ class HistoryEntry(BaseModel):
     timestamp:      str
     original_path:  str
     new_path:       str
+    operation:      Optional[str]       = None      # "move" or "copy"
     match_info:     Optional[Dict[str, Any]] = None
     model_config = {"extra": "ignore"}  # tolerate extra keys added in future history entries
 
@@ -297,14 +329,19 @@ class PresetEntry(BaseModel):
     scheme:         str
 
 class PresetCreateRequest(BaseModel):
-    name:           str = Field(..., min_length=1)
-    scheme:         str = Field(..., min_length=1)
+    name:           str = Field(..., min_length=1, max_length=100)
+    scheme:         str = Field(..., min_length=1, max_length=MAX_SCHEME_LEN)
 
 class PresetsResponse(BaseModel):
     presets:        List[PresetEntry]
 
 
 # ── Settings models ───────────────────────────────────────────────────────────
+
+class CustomPattern(BaseModel):
+    """A user-defined filename pattern (also consumed by the GUI)."""
+    name:       str = Field(..., min_length=1, max_length=100)
+    pattern:    str = Field(..., min_length=1, max_length=MAX_PATTERN_LEN)
 
 class SettingsResponse(BaseModel):
     tmdb_key_set:           bool
@@ -315,27 +352,46 @@ class SettingsResponse(BaseModel):
     prowlarr_url:           Optional[str] = None
     default_naming_scheme:  Optional[str] = None
     default_output_dir:     Optional[str] = None
+    # ── Newer settings shared with the desktop GUI ──
+    language:               str           = "en"
+    custom_patterns:        List[CustomPattern] = Field(default_factory=list)
+    anidb_enabled:          bool          = False
+    anidb_client:           Optional[str] = None
+    anidb_clientver:        Optional[str] = None
+    anidb_username:         Optional[str] = None
+    # Secrets are never echoed back — only whether they are configured.
+    anidb_password_set:     bool          = False
 
 class SettingsUpdateRequest(BaseModel):
-    tmdb_api_key:           Optional[str] = None
-    tvdb_api_key:           Optional[str] = None
-    opensubtitles_api_key:  Optional[str] = None
-    sonarr_url:             Optional[str] = None
-    sonarr_key:             Optional[str] = None
-    radarr_url:             Optional[str] = None
-    radarr_key:             Optional[str] = None
-    prowlarr_url:           Optional[str] = None
-    prowlarr_key:           Optional[str] = None
-    default_naming_scheme:  Optional[str] = None
-    default_output_dir:     Optional[str] = None
+    tmdb_api_key:           Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    tvdb_api_key:           Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    opensubtitles_api_key:  Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    sonarr_url:             Optional[str] = Field(None, max_length=MAX_URL_LEN)
+    sonarr_key:             Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    radarr_url:             Optional[str] = Field(None, max_length=MAX_URL_LEN)
+    radarr_key:             Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    prowlarr_url:           Optional[str] = Field(None, max_length=MAX_URL_LEN)
+    prowlarr_key:           Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    default_naming_scheme:  Optional[str] = Field(None, max_length=MAX_SCHEME_LEN)
+    default_output_dir:     Optional[str] = Field(None, max_length=MAX_PATH_LEN)
+    # ── Newer settings shared with the desktop GUI ──
+    language:               Optional[str] = Field(None, max_length=MAX_LANGUAGE_LEN)
+    custom_patterns:        Optional[List[CustomPattern]] = Field(None,
+                                                                 max_length=MAX_PATTERNS)
+    anidb_enabled:          Optional[bool] = None
+    anidb_client:           Optional[str] = Field(None, max_length=100)
+    anidb_clientver:        Optional[str] = Field(None, max_length=32)
+    anidb_username:         Optional[str] = Field(None, max_length=256)
+    anidb_password:         Optional[str] = Field(None, max_length=256)
 
 
 # ── Watcher models ────────────────────────────────────────────────────────────
 
 class WatcherCreateRequest(BaseModel):
-    directory:          str              = Field(..., description="Directory to monitor")
-    naming_scheme:      str              = Field("{n} ({y})")
-    output_dir:         Optional[str]    = None
+    directory:          str              = Field(..., min_length=1, max_length=MAX_PATH_LEN,
+                                                 description="Directory to monitor")
+    naming_scheme:      str              = Field("{n} ({y})", max_length=MAX_SCHEME_LEN)
+    output_dir:         Optional[str]    = Field(None, max_length=MAX_PATH_LEN)
     data_source:        DataSource       = DataSource.TMDB
     operation:          FileOperation    = FileOperation.MOVE
     download_artwork:   bool             = False

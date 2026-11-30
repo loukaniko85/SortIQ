@@ -41,6 +41,15 @@ if _settings_path.exists():
 
 # ── App ───────────────────────────────────────────────────────────────────────
 
+def _version() -> str:
+    """Single source of truth: the VERSION file at the project root."""
+    try:
+        return (Path(__file__).resolve().parents[1] / "VERSION").read_text(
+            encoding="utf-8").strip()
+    except Exception:
+        return "1.3"
+
+
 app = FastAPI(
     title        = "SortIQ API",
     description  = (
@@ -65,7 +74,7 @@ app = FastAPI(
         "| `POST /api/v1/history/undo` | Undo last rename |\n"
         "| `POST /api/v1/history/redo` | Redo last undone rename |\n"
     ),
-    version      = "1.3.0",
+    version      = _version(),
     contact      = {"name": "loukaniko"},
     license_info = {"name": "MIT"},
     docs_url     = "/docs",
@@ -95,8 +104,10 @@ app.add_middleware(
 )
 
 # ── Authentication ────────────────────────────────────────────────────────────
-# When SORTIQ_API_KEY is set (env or settings.json), all API endpoints
-# require the key in an X-Api-Key or Authorization header.
+# Enabled by default and fail-closed: every request must carry the API key from
+# SORTIQ_API_KEY (env or ~/.sortiq/settings.json). Only an explicit
+# SORTIQ_AUTH_DISABLED=1 (trusted networks) turns it off. OPTIONS pre-flights
+# and the docs/health endpoints are exempt.
 app.add_middleware(ApiKeyMiddleware)
 
 # ── Routers ────────────────────────────────────────────────────────────────────

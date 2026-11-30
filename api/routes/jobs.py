@@ -6,8 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import List, Optional
-
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from ..models import JobRequest, JobSummary, JobDetail, JobStatus
@@ -32,7 +31,7 @@ def create_job(req: JobRequest):
     The `files` field accepts individual file paths **or** directory paths —
     directories are expanded recursively to all media files inside them.
     """
-    validate_paths(req.files, label="file")
+    validate_paths(req.files, label="file", must_exist=True)
     if req.output_dir:
         validate_path(req.output_dir, label="output_dir")
     validate_webhook_url(req.webhook_url)
@@ -42,8 +41,8 @@ def create_job(req: JobRequest):
 
 @router.get("", response_model=List[JobSummary], summary="List all jobs")
 def list_jobs(
-    status: Optional[str] = None,
-    limit:  int = 100,
+    status: Optional[str] = Query(None, max_length=32),
+    limit:  int = Query(100, ge=1, le=1000),
 ):
     """
     Return all jobs, most recent first.

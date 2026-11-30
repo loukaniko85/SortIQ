@@ -3,6 +3,7 @@
 """
 
 from __future__ import annotations
+from pathlib import Path
 from typing import List
 from fastapi import APIRouter, HTTPException
 from ..models import WatcherCreateRequest, WatcherInfo, WatcherStatus
@@ -28,6 +29,8 @@ def create_watcher(req: WatcherCreateRequest):
     `POST /watchers/{id}/start`.
     """
     validate_path(req.directory, must_exist=True, label="directory")
+    if not Path(req.directory).resolve().is_dir():
+        raise HTTPException(400, f"directory is not a directory: {req.directory}")
     if req.output_dir:
         validate_path(req.output_dir, label="output_dir")
     wf = watcher_manager.create(req)

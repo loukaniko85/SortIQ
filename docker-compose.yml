@@ -6,10 +6,24 @@
 #   GUI: http://localhost:6080/vnc.html?resize=scale&autoconnect=1
 #   API: http://localhost:8060/docs
 #
+# Authentication / credentials
+# ----------------------------
+# The REST API requires an API key on every request (except /docs, /redoc and
+# /api/v1/health). On first start the container generates a random key, stores
+# it in ~/.sortiq/settings.json (mode 0600) and prints it once to the log:
+#
+#   docker compose logs sortiq | grep -A3 "Generated REST API key"
+#
+# The VNC display is likewise password protected; its random password is
+# printed once in the same log. Send the key as `X-Api-Key: <key>`.
+#
+# The container runs as uid 1000 (`sortiq`). If your host ~/.sortiq is not
+# owned by uid 1000, make it writable first:
+#   sudo chown -R 1000:1000 ~/.sortiq
+#
 # Resolution: set XVFB_RESOLUTION to match your monitor/browser for no black bars
 #   1280x720x24  | 1440x900x24 | 1920x1080x24 | 2560x1440x24
 # ─────────────────────────────────────────────────────────────────────────────
-version: "3.9"
 
 services:
   sortiq:
@@ -18,12 +32,23 @@ services:
     container_name: sortiq
     ports:
       - "6080:6080"   # noVNC — open with ?resize=scale&autoconnect=1
-      - "8060:8060"   # FastAPI REST + Swagger UI
+      - "8060:8060"   # FastAPI REST + Swagger UI (API key required)
     environment:
       # ── API keys (or set them in the GUI Settings dialog) ──────────────────
       - TMDB_API_KEY=${TMDB_API_KEY:-}
       - TVDB_API_KEY=${TVDB_API_KEY:-}
       - OPENSUBTITLES_API_KEY=${OPENSUBTITLES_API_KEY:-}
+      # ── REST authentication ────────────────────────────────────────────────
+      # Auth is ON by default and a random key is generated on first start.
+      # Provide your own fixed key (recommended when scripting against the API):
+      # - SORTIQ_API_KEY=${SORTIQ_API_KEY:-}
+      #
+      # Opt-out (INSECURE — trusted/isolated networks only, never internet-
+      # facing; also publish the port on 127.0.0.1 then):
+      # - SORTIQ_AUTH_DISABLED=1
+      #
+      # Fix the VNC password instead of using a generated one:
+      # - VNC_PASSWORD=${VNC_PASSWORD:-}
       # ── Display resolution — change to match your screen ──────────────────
       # Options: 1280x720x24 | 1440x900x24 | 1920x1080x24 | 2560x1440x24
       - XVFB_RESOLUTION=${XVFB_RESOLUTION:-1440x900x24}
@@ -33,8 +58,8 @@ services:
       # ── Flag used by the GUI to show API status and batch jobs panel ───────
       - RUNNING_IN_DOCKER=1
     volumes:
-      # Persist settings, history, presets
-      - ${HOME}/.sortiq:/root/.sortiq
+      # Persist settings, history, presets (home of the unprivileged `sortiq` user)
+      - ${HOME}/.sortiq:/home/sortiq/.sortiq
       # Your media files — change left side to your actual path
       - ${MEDIA_DIR:-~/Media}:/media
     restart: "no"
@@ -46,10 +71,14 @@ services:
   #   image: sortiq:latest
   #   command: ["api"]
   #   ports:
-  #     - "8060:8060"
+  #     # Loopback-only publishing is the safe default for an API.
+  #     - "127.0.0.1:8060:8060"
   #   environment:
   #     - TMDB_API_KEY=${TMDB_API_KEY:-}
   #     - RUNNING_IN_DOCKER=1
+  #     # Auth is ON by default; a random key is generated and logged once.
+  #     # - SORTIQ_API_KEY=${SORTIQ_API_KEY:-}
+  #     # - SORTIQ_AUTH_DISABLED=1   # INSECURE — trusted networks only
   #   volumes:
-  #     - ${HOME}/.sortiq:/root/.sortiq
+  #     - ${HOME}/.sortiq:/home/sortiq/.sortiq
   #     - ${MEDIA_DIR:-~/Media}:/media
