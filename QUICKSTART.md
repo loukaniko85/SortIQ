@@ -127,15 +127,15 @@ Add `-H "X-Api-Key: $SORTIQ_API_KEY"` to API calls (unless you set
 ```bash
 # Linux AppImage
 ./build_appimage.sh
-# → SortIQ-1.3-x86_64.AppImage
+# → SortIQ-1.4-x86_64.AppImage
 
 # Windows portable zip
 ./build_windows.sh
-# → SortIQ-1.3-Windows.zip
+# → SortIQ-1.4-Windows.zip
 
 # macOS arm64 DMG (Apple Silicon only; Intel Macs run from source)
 ./build_macos.sh
-# → SortIQ-1.3-macOS.dmg
+# → SortIQ-1.4-macOS.dmg
 
 # Docker image
 docker build -t sortiq .

@@ -25,7 +25,7 @@ except OSError as exc:
     raise SystemExit(f"ERROR: cannot read {_version_file}: {exc}")
 if not APP_VERSION:
     raise SystemExit(f"ERROR: VERSION file is empty: {_version_file}")
-# CFBundleVersion must be 1-3 period-separated integers (e.g. 1.3 -> 1.3.0).
+# CFBundleVersion must be 1-3 period-separated integers (e.g. 1.4 -> 1.4.0).
 BUNDLE_VERSION = APP_VERSION if APP_VERSION.count(".") >= 2 else APP_VERSION + ".0"
 
 # ── Data files ────────────────────────────────────────────────────────────────

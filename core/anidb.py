@@ -31,6 +31,8 @@ from typing import Dict, List, Optional
 
 import requests
 
+from .version import get_version
+
 log = logging.getLogger(__name__)
 
 try:  # settings helper lives at the project root
@@ -74,7 +76,7 @@ class AniDBClient:
 
         self.session = session or requests.Session()
         self.session.headers.update({
-            "User-Agent": f"SortIQ/1.3 (+{self.client})",
+            "User-Agent": f"SortIQ/{get_version()} (+{self.client})",
             "Accept": "application/xml,text/xml,*/*",
             "Accept-Encoding": "gzip",
         })

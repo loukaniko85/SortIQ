@@ -19,6 +19,8 @@ from typing import Optional
 
 import requests
 
+from .version import get_version
+
 try:
     from .paths import build_destination, sanitize_component
 except ImportError:  # direct import from the project root
@@ -28,7 +30,7 @@ log = logging.getLogger(__name__)
 
 _PLACEHOLDERS = frozenset({"", "YOUR_OPENSUBTITLES_KEY"})
 _BASE = "https://api.opensubtitles.com/api/v1"
-_APP  = "SortIQ v1.3"
+_APP  = f"SortIQ v{get_version()}"
 
 # Subtitle extensions we are willing to write (from Content-Disposition).
 _SAFE_SUBTITLE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")

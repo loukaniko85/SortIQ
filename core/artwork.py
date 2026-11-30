@@ -21,6 +21,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from .version import get_version
+
 try:
     from .paths import is_within, sanitize_component
 except ImportError:  # direct import from the project root
@@ -95,7 +97,7 @@ class ArtworkDownloader:
         self.image_base     = "https://image.tmdb.org/t/p"
         self.fanart_base    = "https://webservice.fanart.tv/v3"
         self.session        = requests.Session()
-        self.session.headers.update({"User-Agent": "SortIQ/1.3"})
+        self.session.headers.update({"User-Agent": f"SortIQ/{get_version()}"})
 
     # ── TMDB ──────────────────────────────────────────────────────
 

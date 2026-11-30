@@ -14,6 +14,8 @@ from typing import Dict, List, Optional
 
 import requests
 
+from .version import get_version
+
 try:  # settings helpers live at the project root
     from config import get_anidb_settings, get_custom_patterns, get_language
 except ImportError:  # pragma: no cover - allows importing the module standalone
@@ -395,7 +397,7 @@ class MediaMatcher:
 
         self.session = requests.Session()
         self.session.headers.update({
-            "User-Agent": "SortIQ/1.3",
+            "User-Agent": f"SortIQ/{get_version()}",
             "Accept": "application/json",
         })
 

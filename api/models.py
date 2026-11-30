@@ -8,6 +8,8 @@ from enum import Enum
 from datetime import datetime
 from pydantic import BaseModel, Field, StringConstraints
 
+from core.version import get_version
+
 # ── Shared input limits ───────────────────────────────────────────────────────
 # Every field that ends up as a filesystem path or a shell-adjacent string is
 # length-bounded, and every list is item-capped. This keeps a single request
@@ -426,6 +428,6 @@ class WatcherInfo(BaseModel):
 
 class HealthResponse(BaseModel):
     status:         str
-    version:        str                 = "1.3.0"
+    version:        str                 = Field(default_factory=lambda: get_version() + ".0")
     tmdb_key_set:   bool
     mediainfo_available: bool

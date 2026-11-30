@@ -6,7 +6,7 @@
 Matches, renames and organises your movies, TV shows and anime automatically.
 
 [![Build](https://github.com/loukaniko85/sortiq/actions/workflows/build.yml/badge.svg)](https://github.com/loukaniko85/sortiq/actions/workflows/build.yml)
-![Version](https://img.shields.io/badge/version-1.3-orange)
+![Version](https://img.shields.io/badge/version-1.4-orange)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)
@@ -395,7 +395,7 @@ pytest -q                            # test suite
 ```bash
 # Linux AppImage (self-contained, ~115 MB)
 ./build_appimage.sh
-# Produces: SortIQ-<VERSION>-x86_64.AppImage  (e.g. SortIQ-1.3-x86_64.AppImage)
+# Produces: SortIQ-<VERSION>-x86_64.AppImage  (e.g. SortIQ-1.4-x86_64.AppImage)
 
 # Windows portable zip (run in Git Bash or GitHub Actions)
 ./build_windows.sh

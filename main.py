@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SortIQ v1.3 — Intelligent media sorting & renaming. Amber on obsidian.
+SortIQ — Intelligent media sorting & renaming. Amber on obsidian.
 """
 
 import sys
@@ -38,10 +38,7 @@ def api_headers() -> dict:
 
 def app_version() -> str:
     """Single source of truth: the VERSION file next to this script."""
-    try:
-        return (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
-    except Exception:
-        return "1.3"
+    return get_version()
 
 def load_settings() -> dict:
     # Migrate settings from old ~/.mediarenamer path (pre-SortIQ installs)
@@ -101,6 +98,7 @@ try:
     from core.matcher import MediaMatcher
     from core.renamer import FileRenamer, validate_scheme
     from core.paths import build_destination, is_within
+    from core.version import get_version
     from core.subtitle_fetcher import SubtitleFetcher
     from core.history import RenameHistory
     from core.presets import PresetManager
@@ -111,6 +109,7 @@ except ImportError:
     from core.matcher import MediaMatcher
     from core.renamer import FileRenamer, validate_scheme
     from core.paths import build_destination, is_within
+    from core.version import get_version
     from core.subtitle_fetcher import SubtitleFetcher
     from core.history import RenameHistory
     from core.presets import PresetManager
@@ -2517,7 +2516,7 @@ class SortIQApp(QMainWindow):
         title = QLabel("SortIQ")
         title.setStyleSheet(f"color:{C_TEXT}; font-size:16px; font-weight:700; letter-spacing:-0.5px; border:none;")
         h.addWidget(title)
-        badge = QLabel("v1.3")
+        badge = QLabel(f"v{app_version()}")
         badge.setStyleSheet(f"color:{C_AMBER_DIM}; background:rgba(245,158,11,0.1); border:1px solid {C_AMBER_DIM}; border-radius:3px; padding:1px 5px; font-size:9px; font-weight:700; letter-spacing:1px;")
         h.addWidget(badge)
         h.addStretch()

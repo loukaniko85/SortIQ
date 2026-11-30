@@ -43,11 +43,8 @@ if _settings_path.exists():
 
 def _version() -> str:
     """Single source of truth: the VERSION file at the project root."""
-    try:
-        return (Path(__file__).resolve().parents[1] / "VERSION").read_text(
-            encoding="utf-8").strip()
-    except Exception:
-        return "1.3"
+    from core.version import get_version
+    return get_version()
 
 
 app = FastAPI(

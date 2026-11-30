@@ -5,13 +5,14 @@ SortIQ/
 ├── main.py                          # PyQt6 GUI application (~3,660 lines)
 ├── cli.py                           # Command-line interface
 ├── config.py                        # Legacy config shim + env/settings helpers (runtime settings in ~/.sortiq/settings.json)
-├── VERSION                          # Single source of truth for the app version (currently 1.3)
+├── VERSION                          # Single source of truth for the app version (currently 1.4)
 ├── requirements.txt                 # Runtime Python dependencies
 ├── requirements-dev.txt             # Test tooling (pytest, pytest-cov) + runtime requirements
 ├── sortiq.spec                      # PyInstaller spec (Windows .exe / macOS .app; Linux fallback)
 │
 ├── core/                            # Core business logic
-│   ├── paths.py                     # Centralised app-data paths (~/.sortiq settings/history/presets)
+│   ├── paths.py                     # Destination/path containment helpers
+│   ├── version.py                   # Reads the root VERSION file (single source of truth)
 │   ├── matcher.py                   # Filename parsing + TMDB/TVDB/AniDB matching
 │   ├── anidb.py                     # Optional native AniDB client with TMDB fallback
 │   ├── renamer.py                   # Naming scheme token substitution + file operations
@@ -164,5 +165,5 @@ API keys can also be provided as environment variables (`TMDB_API_KEY`, `TVDB_AP
 | `build_macos.sh` | PyInstaller + create-dmg/hdiutil | `SortIQ-<VERSION>-macOS.dmg` (arm64) |
 | `docker build` | Docker | `sortiq` Docker image |
 
-`<VERSION>` is read from the repository's `VERSION` file (currently `1.3`), so
+`<VERSION>` is read from the repository's `VERSION` file (currently `1.4`), so
 the same value is used by `main.py`, the build scripts, and `sortiq.spec`.
