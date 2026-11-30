@@ -708,7 +708,6 @@ class SettingsDialog(QDialog):
 
         credit = QLabel(
             "Built by <b style=\'color:#F59E0B;\'>loukaniko</b>"
-            " with a little help from his <b style=\'color:#6B7280;\'>LLM</b>"
         )
         credit.setStyleSheet("color: #9CA3AF; font-size: 14px; border: none;")
         credit.setAlignment(Qt.AlignmentFlag.AlignCenter)

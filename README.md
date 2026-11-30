@@ -443,9 +443,9 @@ attached to GitHub Releases; the Docker image is published to
 
 ## Credits
 
-Built by **loukaniko** with a little help from his LLM.
+Built by **loukaniko**.
 
-**Contributors:** loukaniko, opencode
+**Contributors:** loukaniko
 
 Powered by [TheMovieDB](https://www.themoviedb.org/) · [TheTVDB](https://thetvdb.com/) · [AniDB](https://anidb.net/) · [FanArt.tv](https://fanart.tv/) · [OpenSubtitles](https://www.opensubtitles.com/) · [FastAPI](https://fastapi.tiangolo.com/) · [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) · [noVNC](https://novnc.com/)
 
