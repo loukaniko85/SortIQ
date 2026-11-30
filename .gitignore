@@ -1,0 +1,64 @@
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+
+# ── Build outputs / release artifacts ─────────────────────────────────────────
+build/
+dist/
+*.AppImage
+*.dmg
+*.exe
+*.zip
+assets/sortiq.ico
+assets/sortiq.icns
+
+# ── Generated helper scripts ──────────────────────────────────────────────────
+run_app.sh
+
+# ── Test / coverage state ─────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ── Local runtime state ───────────────────────────────────────────────────────
+# Settings and history live in ~/.sortiq at runtime; ignore any copies accidentally
+# written into the working tree.
+history.json
+*.history.json
+settings.json
+presets.json
+.sortiq/
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+*.log
+
+# ── Tooling / editors ─────────────────────────────────────────────────────────
+.claude/
+.idea/
+.vscode/
+.DS_Store
+
+# ── Secrets guard ─────────────────────────────────────────────────────────────
+# Never commit credentials or API keys. This is intentionally broad so files such
+# as token.txt, client_secret.json, or mytoken.json cannot be staged by mistake.
+*token*
+*secret*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Keep legitimate source/test files visible even if their names contain
+# "token" or "secret" (the guard above is aimed at credential/data files).
+!*.py

@@ -3,7 +3,9 @@
 ## What's included
 
 SortIQ is a free, open-source FileBot alternative built on Python + PyQt6.
-It runs as a native desktop app (Linux AppImage, Windows portable, macOS Universal DMG), a browser GUI via Docker + noVNC, and exposes a full REST API.
+It runs as a native desktop app (Linux AppImage, Windows portable, macOS arm64
+DMG for Apple Silicon), a browser GUI via Docker + noVNC, and exposes a full
+REST API. The published macOS DMG is arm64-only; Intel Macs run from source.
 
 ---
 
@@ -13,9 +15,9 @@ It runs as a native desktop app (Linux AppImage, Windows portable, macOS Univers
 |---|---|
 | TMDB matching | Movies and TV shows via The Movie Database |
 | TVDB matching | TV shows via TheTVDB |
-| AniDB matching | Anime via AniDB |
-| Naming scheme tokens | `{n}` title · `{y}` year · `{s}{e}` season/ep · `{t}` ep title · `{vf}` res · `{vc}` codec · `{af}` audio · `{ac}` channels |
-| Presets | Plex, Kodi, Jellyfin, Emby presets built-in; save custom schemes |
+| AniDB matching | Optional native AniDB lookup; falls back to TMDB when unavailable |
+| Naming scheme tokens | `{n}` title · `{y}` year · `{s}` season number · `{e}` episode · `{t}` ep title · `{vf}` res · `{vc}` codec · `{af}` audio · `{ac}` channels · `{bit}` bit depth |
+| Presets | Plex, Kodi, Jellyfin, FileBot-style, Anime, and generic presets built in; save custom schemes |
 | Dry run | Preview all renames without touching any files |
 | Move / Copy | Rename-in-place or copy to output directory |
 | Conflict resolution | Choose Skip, Rename with suffix `(1)`, or Overwrite per batch |
@@ -24,6 +26,23 @@ It runs as a native desktop app (Linux AppImage, Windows portable, macOS Univers
 | Undo Batch | Reverse an entire rename run in one click |
 | IMDb ID search | Type `tt1234567` in manual search to match by IMDb ID directly |
 | TMDB result caching | Per-session cache — 20 TV episodes do only 1 show lookup |
+
+## Anime support
+
+| Feature | Details |
+|---|---|
+| Native AniDB lookup | Optional. Enable it in Settings → Matching and supply the AniDB client name/version. Username/password are optional and reserved for full AniDB auth support; the current HTTP lookup is unauthenticated. |
+| TMDB fallback | If AniDB is disabled, unconfigured, unreachable, or returns no result, SortIQ falls back to TMDB automatically. |
+| Absolute-episode parsing | Recognises anime absolute numbering (for example `[Group] Show - 137 [1080p].mkv`) and maps it to Season 1, Episode 137 — the absolute number is kept as the episode number. With AniDB enabled, episode titles are enriched from AniDB where possible. |
+
+## Filename parsing and naming
+
+| Feature | Details |
+|---|---|
+| User-defined regex patterns | Add `name: regex` patterns in Settings → Matching. Named groups `title`, `year`, `season`, `episode`, and `episode_title` are supported. Custom patterns run before the built-in parsers. |
+| Pattern validation | Invalid regular expressions and patterns without named groups are rejected on save. |
+| Naming-token validation | Unknown or malformed `{token}` placeholders are reported before a rename instead of being left silently in the output name. |
+| Metadata language | Select the TMDB title/overview language in Settings → Matching, or pass `--language` on the CLI (ISO 639-1, e.g. `en`, `ja`, `de`). Subtitle language is separate. |
 
 ## Keyboard shortcuts
 
@@ -86,7 +105,7 @@ FanArt.tv provides artwork types unavailable on TMDB: transparent text logos, ch
 
 ## Metadata & sidecar files
 
-- **Write Metadata** — embed tags into MP4/M4V (title, year, description, poster) and MKV (via mkvpropedit, no re-encode)
+- **Write Metadata** — embed tags into MP4/M4V (title, year, description, poster) and MKV (via mkvpropedit, no re-encode; graceful fallback if mkvtoolnix is not installed)
 - **Write NFO** — generate Kodi/Jellyfin/Emby compatible `.nfo` XML sidecar files
 - **Subtitles** — fetch from OpenSubtitles by file hash (exact release match) with title fallback; language selectable in Settings
 - **Checksums** — MD5/SHA1/SHA256 with optional `.sfv` sidecar files
@@ -97,7 +116,7 @@ FanArt.tv provides artwork types unavailable on TMDB: transparent text logos, ch
 |---|---|
 | **Duplicate Finder** | Scan a directory for duplicate video files by content hash |
 | **Watch Folder** | Monitor a folder and auto-rename new media files; skips in-progress downloads (`.part`, `.crdownload`, etc.) |
-| **Batch Jobs** | Async batch rename via REST API with progress, webhooks, and cancel support (Docker) |
+| **Batch Jobs** | Async batch rename via REST API with progress, SSE streaming, webhooks, and cancel support (Docker) |
 
 ## API
 
@@ -108,13 +127,14 @@ Full REST API (Docker mode) at `http://localhost:8060/docs`:
 | `POST /api/v1/media/scan` | Scan a directory for media files |
 | `POST /api/v1/media/parse` | Parse a filename into metadata (no API calls) |
 | `POST /api/v1/media/search` | Search TMDB for movies or TV shows |
-| `POST /api/v1/media/match` | Match files against TMDB/TVDB |
+| `POST /api/v1/media/match` | Match files against TMDB/TVDB/AniDB |
 | `POST /api/v1/media/rename` | Match and rename (synchronous) |
 | `POST /api/v1/media/auto-rename` | Scan directory + match + rename in one call |
 | `POST /api/v1/media/stats` | Library statistics (counts, sizes, resolution breakdown) |
 | `POST /api/v1/media/checksum` | Generate MD5/SHA1/SHA256 checksums |
-| `POST /api/v1/jobs` | Submit async batch rename job |
+| `POST /api/v1/jobs` | Submit async batch rename job (`202 Accepted`) |
 | `GET /api/v1/jobs/{id}` | Poll progress, results, and log |
+| `GET /api/v1/jobs/{id}/stream` | Stream live progress via Server-Sent Events |
 | `GET /api/v1/history` | Rename history |
 | `POST /api/v1/history/undo` | Undo last rename |
 | `POST /api/v1/history/redo` | Redo previously undone rename |
@@ -122,6 +142,12 @@ Full REST API (Docker mode) at `http://localhost:8060/docs`:
 | `GET /api/v1/watchers` | List all watch folders |
 | `GET /api/v1/settings` | Read current settings |
 | `PATCH /api/v1/settings` | Update settings (API keys, URLs, defaults) |
+
+**Authentication:** enabled by default and fail-closed. Set `SORTIQ_API_KEY`
+(or `sortiq_api_key` in settings) and send it as `X-Api-Key: <key>` or
+`Authorization: Bearer <key>`. `/`, `/docs`, `/redoc`, `/openapi.json`, and
+`/api/v1/health` are always public. `SORTIQ_AUTH_DISABLED=1` explicitly turns
+auth off for trusted networks only. See [API.md](API.md).
 
 ---
 
@@ -154,11 +180,23 @@ Full REST API (Docker mode) at `http://localhost:8060/docs`:
 
 ---
 
-## Roadmap
+## Shipped in this release
 
-- Regex custom filename patterns for unusual releases
-- Collection statistics dashboard showing library completeness by show and year
-- Trakt.tv watched history sync
-- eBook support — rename `.epub` and `.mobi` files by ISBN or title
+- Native, optional AniDB lookup with TMDB fallback
+- Anime absolute-episode parsing
+- User-defined regex filename patterns with named groups
+- Naming-token validation before renames
+- Metadata language selection (GUI and `--language`)
+- API key authentication (`SORTIQ_API_KEY`, `X-Api-Key` / Bearer)
+- SSE job progress streaming at `GET /api/v1/jobs/{job_id}/stream`
+- Single-source `VERSION` file used by the desktop app, build scripts, and spec
+
+## Upcoming
+
+- Trakt.tv watched-history sync
+- eBook support — rename EPUB/MOBI by ISBN or title
 - Hardlink support — rename without using extra disk space
+- Collection completeness dashboard
 - Lidarr integration for music libraries
+- Regex-pattern preset library
+- Full AniDB authentication support

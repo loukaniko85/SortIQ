@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # SortIQ Windows build
 #
-# Produces:  SortIQ-1.3-Windows.zip  (portable folder)
+# Produces:  SortIQ-<VERSION>-Windows.zip  (portable folder)
 #
 # Run in:  Git Bash, MSYS2, or GitHub Actions (windows-latest)
 # Needs:   Python 3.11+, pip
@@ -10,19 +10,39 @@
 set -e
 
 APP_NAME="SortIQ"
-APP_VERSION="1.3"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "${SCRIPT_DIR}"
+VERSION_FILE="${SCRIPT_DIR}/VERSION"
+
+if [ ! -s "${VERSION_FILE}" ]; then
+    echo "ERROR: VERSION file missing or empty: ${VERSION_FILE}"
+    exit 1
+fi
+APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
+if [ -z "${APP_VERSION}" ]; then
+    echo "ERROR: VERSION file is empty: ${VERSION_FILE}"
+    exit 1
+fi
+
+# Prefer `python` (Windows / Git Bash); fall back to `python3` (Linux CI helpers).
+if command -v python >/dev/null 2>&1; then
+    PYTHON=python
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+else
+    echo "ERROR: Python not found (tried python and python3)"
+    exit 1
+fi
 
 echo "=== Building ${APP_NAME} ${APP_VERSION} for Windows ==="
 
 # ── 1. Install dependencies ───────────────────────────────────────────────────
 echo "[1/4] Installing Python dependencies..."
-pip install --upgrade pyinstaller pillow --quiet
+"${PYTHON}" -m pip install --upgrade pyinstaller pillow --quiet
 
 # ── 2. Generate .ico ──────────────────────────────────────────────────────────
 echo "[2/4] Generating Windows icon..."
-python3 - << 'PYEOF'
+"${PYTHON}" - << 'PYEOF'
 from pathlib import Path
 try:
     from PIL import Image
@@ -47,7 +67,7 @@ PYEOF
 echo "[3/4] Running PyInstaller..."
 rm -rf "build/SortIQ" "dist/SortIQ"
 
-pyinstaller sortiq.spec --noconfirm --clean 2>&1 | tail -8
+"${PYTHON}" -m PyInstaller sortiq.spec --noconfirm --clean 2>&1 | tail -8
 
 DIST_DIR="dist/SortIQ"
 if [ ! -d "${DIST_DIR}" ]; then
@@ -64,8 +84,8 @@ rm -f "${OUTPUT}"
 cd dist
 if command -v zip &>/dev/null; then
     zip -r "${OUTPUT}" "SortIQ/" -q
-elif python3 -c "import zipfile" 2>/dev/null; then
-    python3 -c "
+elif "${PYTHON}" -c "import zipfile" 2>/dev/null; then
+    "${PYTHON}" -c "
 import zipfile, os, sys
 from pathlib import Path
 output = sys.argv[1]

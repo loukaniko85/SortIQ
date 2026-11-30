@@ -13,16 +13,25 @@ import json
 import os
 import struct
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
 import requests
+
+try:
+    from .paths import build_destination, sanitize_component
+except ImportError:  # direct import from the project root
+    from core.paths import build_destination, sanitize_component
 
 log = logging.getLogger(__name__)
 
 _PLACEHOLDERS = frozenset({"", "YOUR_OPENSUBTITLES_KEY"})
 _BASE = "https://api.opensubtitles.com/api/v1"
 _APP  = "SortIQ v1.3"
+
+# Subtitle extensions we are willing to write (from Content-Disposition).
+_SAFE_SUBTITLE_EXT = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
 
 
 def _read_osub_key() -> str:
@@ -208,17 +217,29 @@ class SubtitleFetcher:
                 f"Subtitle CDN download returned HTTP {sub_resp.status_code}"
             )
 
-        # Detect extension from Content-Disposition, default .srt
+        # Detect extension from Content-Disposition, default .srt.
+        # The header is server-controlled: never trust it as a path.
         content_disp = sub_resp.headers.get("Content-Disposition", "")
         ext = ".srt"
         for part in content_disp.split(";"):
             part = part.strip()
-            if part.startswith("filename="):
-                fname = part[9:].strip('"')
-                ext   = Path(fname).suffix or ".srt"
+            if part.lower().startswith("filename="):
+                fname = part.split("=", 1)[1].strip().strip('"').strip("'")
+                candidate = Path(fname).name           # drop any directories
+                candidate_ext = Path(candidate).suffix
+                if candidate_ext and _SAFE_SUBTITLE_EXT.match(candidate_ext):
+                    ext = candidate_ext.lower()
                 break
 
-        out_path = Path(original_path).with_suffix(ext)
+        # Keep the subtitle next to the media file, with a sanitised name.
+        src = Path(original_path)
+        stem = sanitize_component(src.stem) or "subtitle"
+        try:
+            out_path = build_destination(src.parent, stem + ext)
+        except ValueError as exc:
+            log.warning("Unsafe subtitle destination for %s: %s", original_path, exc)
+            return None
+
         out_path.write_bytes(sub_resp.content)
         return str(out_path)
 

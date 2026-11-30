@@ -11,7 +11,7 @@ import logging
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional, Iterator
+from typing import Dict, Optional, Iterator
 
 log = logging.getLogger(__name__)
 
@@ -27,17 +27,25 @@ def _iter_names(mi: Dict, *keys) -> Iterator[str]:
         val = mi.get(key)
         if val is not None:
             found = False
-            if isinstance(val, list):
-                for item in val:
-                    name = item.get("name", "") if isinstance(item, dict) else str(item)
-                    if name and name.strip():
-                        yield name.strip()
-                        found = True
-            elif isinstance(val, str):
-                for part in val.split(","):
-                    if part.strip():
-                        yield part.strip()
-                        found = True
+            try:
+                if isinstance(val, list):
+                    for item in val:
+                        if item is None:
+                            continue
+                        try:
+                            name = item.get("name", "") if isinstance(item, dict) else str(item)
+                        except Exception:
+                            continue
+                        if name and str(name).strip():
+                            yield str(name).strip()
+                            found = True
+                elif isinstance(val, str):
+                    for part in val.split(","):
+                        if part.strip():
+                            yield part.strip()
+                            found = True
+            except Exception as exc:  # never let odd metadata break the NFO
+                log.debug("Skipping unreadable metadata field %r: %s", key, exc)
             if found:
                 return  # use first key that actually yielded names
 
@@ -64,12 +72,37 @@ def _indent(elem, level=0):
 
 
 def _text(parent: ET.Element, tag: str, value) -> Optional[ET.Element]:
-    """Add a child element with text if value is truthy."""
-    if value is not None and str(value).strip():
+    """Add a child element with text if value is non-empty.
+
+    Conversion failures are logged and skipped — one bad field must not drop
+    the whole NFO file.
+    """
+    if value is None:
+        return None
+    try:
+        text = str(value).strip()
+    except Exception as exc:
+        log.debug("Skipping NFO field %s: %s", tag, exc)
+        return None
+    if not text:
+        return None
+    try:
         el = ET.SubElement(parent, tag)
-        el.text = str(value).strip()
+        el.text = text
         return el
-    return None
+    except Exception as exc:
+        log.debug("Could not write NFO field %s: %s", tag, exc)
+        return None
+
+
+def _slice(value, length: int) -> str:
+    """Safely take the first *length* characters of a possibly non-string value."""
+    if value is None:
+        return ""
+    try:
+        return str(value)[:length]
+    except Exception:
+        return ""
 
 
 class NFOWriter:
@@ -90,10 +123,16 @@ class NFOWriter:
 
         try:
             media_type = match_info.get("type", "movie")
-            if media_type == "tv":
-                xml_str = self._episode_nfo(match_info)
-            else:
-                xml_str = self._movie_nfo(match_info)
+            try:
+                if media_type == "tv":
+                    xml_str = self._episode_nfo(match_info)
+                else:
+                    xml_str = self._movie_nfo(match_info)
+            except Exception as build_exc:
+                # One malformed field must not lose the whole sidecar file.
+                log.warning("NFO build error (%s) — writing minimal NFO: %s",
+                            nfo_path, build_exc)
+                xml_str = self._minimal_nfo(match_info)
 
             with open(nfo_path, "w", encoding="utf-8") as f:
                 f.write('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n')
@@ -103,6 +142,15 @@ class NFOWriter:
             log.error("NFO write error: %s", e)
             return None
 
+    def _minimal_nfo(self, mi: Dict) -> str:
+        """Fallback NFO containing only the fields that are safe to write."""
+        tag = "episodedetails" if mi.get("type") == "tv" else "movie"
+        root = ET.Element(tag)
+        _text(root, "title", mi.get("episode_title") or mi.get("title"))
+        _text(root, "year", mi.get("year"))
+        _indent(root)
+        return ET.tostring(root, encoding="unicode")
+
     def write_tvshow(self, show_dir: str, match_info: Dict) -> Optional[str]:
         """
         Write a tvshow.nfo in the show root directory.
@@ -110,7 +158,12 @@ class NFOWriter:
         """
         nfo_path = os.path.join(show_dir, "tvshow.nfo")
         try:
-            xml_str = self._tvshow_nfo(match_info)
+            try:
+                xml_str = self._tvshow_nfo(match_info)
+            except Exception as build_exc:
+                log.warning("tvshow.nfo build error — writing minimal NFO: %s",
+                            build_exc)
+                xml_str = self._minimal_nfo({**match_info, "type": "tv"})
             with open(nfo_path, "w", encoding="utf-8") as f:
                 f.write('<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n')
                 f.write(xml_str)
@@ -131,7 +184,7 @@ class NFOWriter:
         _text(root, "rating",        mi.get("rating") or mi.get("vote_average"))
         _text(root, "votes",         mi.get("vote_count"))
         _text(root, "plot",          mi.get("overview") or mi.get("plot"))
-        _text(root, "outline",       mi.get("tagline") or mi.get("overview", "")[:200])
+        _text(root, "outline",       mi.get("tagline") or _slice(mi.get("overview"), 200))
         _text(root, "tagline",       mi.get("tagline"))
         _text(root, "runtime",       mi.get("runtime"))
         _text(root, "mpaa",          mi.get("certification") or mi.get("mpaa"))
@@ -165,11 +218,15 @@ class NFOWriter:
         # Language
         _text(root, "language", mi.get("original_language"))
 
-        # Collection
-        if mi.get("collection"):
+        # Collection — may be a dict (TMDB), a string, or missing entirely.
+        collection = mi.get("collection")
+        if isinstance(collection, dict):
             coll = ET.SubElement(root, "set")
-            _text(coll, "name",     mi["collection"].get("name"))
-            _text(coll, "overview", mi["collection"].get("overview"))
+            _text(coll, "name",     collection.get("name"))
+            _text(coll, "overview", collection.get("overview"))
+        elif isinstance(collection, str) and collection.strip():
+            coll = ET.SubElement(root, "set")
+            _text(coll, "name", collection)
 
         _indent(root)
         return ET.tostring(root, encoding="unicode")

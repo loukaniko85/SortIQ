@@ -1,0 +1,61 @@
+# ── Version control / tooling ─────────────────────────────────────────────────
+.git
+.gitignore
+.github
+.claude
+.opencode
+.omo
+
+# ── Python caches ─────────────────────────────────────────────────────────────
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.coverage
+htmlcov
+
+# ── Build outputs / release artifacts ─────────────────────────────────────────
+dist
+build
+*.AppImage
+*.dmg
+*.exe
+*.zip
+assets/sortiq.ico
+assets/sortiq.icns
+run_app.sh
+
+# ── Local environments ────────────────────────────────────────────────────────
+venv
+.venv
+env
+
+# ── Tests and development-only files ──────────────────────────────────────────
+tests
+requirements-dev.txt
+
+# ── Docs not needed at runtime ────────────────────────────────────────────────
+*.md
+LICENSE
+
+# ── Logs / local state ────────────────────────────────────────────────────────
+*.log
+history.json
+settings.json
+presets.json
+.sortiq
+
+# ── Secrets ───────────────────────────────────────────────────────────────────
+.env
+.env.*
+*token*
+*secret*
+*.pem
+*.key
+
+# ── Other Docker files (the Dockerfile COPYs explicit paths) ──────────────────
+Dockerfile
+docker-compose.yml
+docker-run.sh
+.dockerignore

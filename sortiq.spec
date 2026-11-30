@@ -16,6 +16,19 @@ from PyInstaller.utils.hooks import collect_data_files
 IS_MACOS   = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
 
+# ── Version (single source of truth) ─────────────────────────────────────────
+# SPECPATH is set by PyInstaller to the directory containing this spec file.
+_spec_dir = Path(SPECPATH) if "SPECPATH" in globals() else Path.cwd()
+_version_file = _spec_dir / "VERSION"
+try:
+    APP_VERSION = _version_file.read_text(encoding="utf-8").strip()
+except OSError as exc:
+    raise SystemExit(f"ERROR: cannot read {_version_file}: {exc}")
+if not APP_VERSION:
+    raise SystemExit(f"ERROR: VERSION file is empty: {_version_file}")
+# CFBundleVersion must be 1-3 period-separated integers (e.g. 1.3 -> 1.3.0).
+BUNDLE_VERSION = APP_VERSION if APP_VERSION.count(".") >= 2 else APP_VERSION + ".0"
+
 # ── Data files ────────────────────────────────────────────────────────────────
 datas = []
 
@@ -26,6 +39,9 @@ if assets_dir.exists():
         datas.append((str(png), "assets"))
     if Path("assets/sortiq.icns").exists():
         datas.append(("assets/sortiq.icns", "assets"))
+
+# Ship VERSION so main.py can resolve the runtime version in packaged builds.
+datas.append((str(_version_file), "."))
 
 # Core Python modules
 datas += [("core", "core"), ("api", "api")]
@@ -67,7 +83,8 @@ hiddenimports = [
 # ── Analysis ──────────────────────────────────────────────────────────────────
 # universal2 (fat arm64+x86_64) is NOT used: pydantic_core and several other
 # deps only ship single-arch arm64 wheels, so PyInstaller cannot merge them.
-# The app builds arm64-native; Rosetta 2 runs it transparently on Intel Macs.
+# The macOS artifact is arm64-native and runs on Apple Silicon only; Intel Macs
+# cannot run arm64 binaries (Rosetta 2 translates x86_64 for Apple Silicon).
 
 a = Analysis(
     ["main.py"],
@@ -116,13 +133,13 @@ if IS_MACOS:
         name="SortIQ.app",
         icon=icon_file,
         bundle_identifier="net.sortiq.app",
-        version="1.3",
+        version=APP_VERSION,
         info_plist={
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,
             "LSMinimumSystemVersion": "11.0",
-            "CFBundleShortVersionString": "1.3",
-            "CFBundleVersion": "1.3.0",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": BUNDLE_VERSION,
             "NSPrincipalClass": "NSApplication",
             "NSAppleScriptEnabled": False,
         },

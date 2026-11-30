@@ -1,9 +1,12 @@
 """
-Media information extractor - extracts technical details from video files using MediaInfo
+Media information extractor - extracts technical details from video files
+using MediaInfo (pymediainfo).
+
+Every field is converted defensively: one unparsable value (e.g. a string
+bitrate) must not discard the rest of the extracted metadata.
 """
 
 import logging
-import os
 from typing import Dict, Optional
 
 log = logging.getLogger(__name__)
@@ -15,156 +18,222 @@ except ImportError:
     MEDIAINFO_AVAILABLE = False
 
 
+def _safe_int(value) -> Optional[int]:
+    """Best-effort int conversion; returns None instead of raising."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(str(value).strip()))
+        except (TypeError, ValueError):
+            log.debug("Could not convert media-info value %r to int", value)
+            return None
+
+
+def _safe_str(value, default: str = "") -> str:
+    try:
+        return str(value).strip() if value is not None else default
+    except Exception:
+        return default
+
+
 class MediaInfoExtractor:
     """Extracts technical metadata from media files"""
-    
+
     def __init__(self):
         self.available = MEDIAINFO_AVAILABLE
         if not self.available:
             log.warning("pymediainfo not installed. Media info extraction disabled. "
                         "Install with: pip install pymediainfo")
-    
+
     def extract_info(self, file_path: str) -> Dict[str, str]:
-        """Extract media information from file"""
+        """Extract media information from file.
+
+        Returns a dict of the fields that could be converted; a failure in one
+        field never discards the others.
+        """
         if not self.available:
             return {}
-            
+
         try:
             media_info = MediaInfo.parse(file_path)
-            
-            info = {}
-            
-            # Video track
-            for track in media_info.tracks:
-                if track.track_type == 'Video':
-                    # Resolution
-                    width = track.width
-                    height = track.height
-                    if width and height:
-                        if height >= 2160:
-                            info['resolution'] = '2160p'
-                            info['vf'] = '2160p'
-                        elif height >= 1440:
-                            info['resolution'] = '1440p'
-                            info['vf'] = '1440p'
-                        elif height >= 1080:
-                            info['resolution'] = '1080p'
-                            info['vf'] = '1080p'
-                        elif height >= 720:
-                            info['resolution'] = '720p'
-                            info['vf'] = '720p'
-                        elif height >= 480:
-                            info['resolution'] = '480p'
-                            info['vf'] = '480p'
-                        else:
-                            info['resolution'] = f"{height}p"
-                            info['vf'] = f"{height}p"
-                    
-                    # Video codec
-                    codec = track.codec_id or track.codec or track.format or ""
-                    if codec:
-                        codec_upper = codec.upper()
-                        if 'AVC' in codec_upper or 'H264' in codec_upper or 'X264' in codec_upper:
-                            info['vc'] = 'AVC'
-                            info['video_codec'] = 'AVC'
-                        elif 'HEVC' in codec_upper or 'H265' in codec_upper or 'X265' in codec_upper:
-                            info['vc'] = 'HEVC'
-                            info['video_codec'] = 'HEVC'
-                        elif 'AV1' in codec_upper or 'AOM' in codec_upper:
-                            info['vc'] = 'AV1'
-                            info['video_codec'] = 'AV1'
-                        elif 'VP9' in codec_upper:
-                            info['vc'] = 'VP9'
-                            info['video_codec'] = 'VP9'
-                        elif 'VP8' in codec_upper:
-                            info['vc'] = 'VP8'
-                            info['video_codec'] = 'VP8'
-                        elif 'VC-1' in codec_upper or 'VC1' in codec_upper or 'WMV3' in codec_upper:
-                            info['vc'] = 'VC1'
-                            info['video_codec'] = 'VC1'
-                        elif 'MPEG' in codec_upper:
-                            info['vc'] = 'MPEG'
-                            info['video_codec'] = 'MPEG'
-                        else:
-                            info['vc'] = codec
-                            info['video_codec'] = codec
-                    
-                    # Bit depth
-                    if track.bit_depth:
-                        info['bit_depth'] = f"{track.bit_depth}bit"
-                    
-                    break
-            
-            # Audio track
-            for track in media_info.tracks:
-                if track.track_type == 'Audio':
-                    # Audio codec/format — use commercial_name for high-res variants,
-                    # codec_id / format for base type detection.
-                    codec      = track.codec_id or track.codec or track.format or ""
-                    commercial = (getattr(track, 'commercial_name', None) or "").upper()
-                    codec_upper = codec.upper()
-                    if codec or commercial:
-                        # Highest specificity first
-                        if 'TRUEHD' in codec_upper or 'TRUE HD' in commercial or 'TRUEHD' in commercial:
-                            label = 'TrueHD'
-                        elif 'ATMOS' in commercial:
-                            label = 'Atmos'
-                        elif 'DTS-HD MA' in commercial or 'DTS-HD MASTER' in commercial or 'MA' in commercial and 'DTS' in codec_upper:
-                            label = 'DTS-MA'
-                        elif 'DTS-HD' in commercial or 'DTS-HD' in codec_upper or 'DTSHD' in codec_upper:
-                            label = 'DTS-HD'
-                        elif 'DTS' in codec_upper:
-                            label = 'DTS'
-                        elif 'EAC3' in codec_upper or 'E-AC' in codec_upper or 'E-AC-3' in commercial or 'EAC3' in commercial:
-                            label = 'EAC3'
-                        elif 'AC3' in codec_upper or 'AC-3' in commercial or ('DOLBY' in commercial and 'PLUS' not in commercial):
-                            label = 'AC3'
-                        elif 'AAC' in codec_upper:
-                            label = 'AAC'
-                        elif 'MP3' in codec_upper or 'MPEG AUDIO' in commercial:
-                            label = 'MP3'
-                        elif 'FLAC' in codec_upper:
-                            label = 'FLAC'
-                        elif 'OPUS' in codec_upper:
-                            label = 'OPUS'
-                        elif 'PCM' in codec_upper or 'LPCM' in codec_upper:
-                            label = 'LPCM'
-                        else:
-                            label = codec
-                        info['ac'] = label
-                        info['audio_codec'] = label
-                    
-                    # Audio channels — pymediainfo may return int or str; normalise first
-                    if track.channel_s:
-                        channels = str(track.channel_s).strip()
-                        channel_map = {'2': '2.0', '6': '5.1', '8': '7.1'}
-                        info['channels'] = channel_map.get(channels, channels)
-
-                    # Audio bitrate
-                    if track.bit_rate:
-                        bitrate = int(track.bit_rate) // 1000  # Convert to kbps
-                        info['audio_bitrate'] = f"{bitrate}kbps"
-                    
-                    break
-            
-            # General file info
-            for track in media_info.tracks:
-                if track.track_type == 'General':
-                    # File size
-                    if track.file_size:
-                        size_mb = int(track.file_size) // (1024 * 1024)
-                        info['file_size'] = f"{size_mb}MB"
-                    
-                    # Duration
-                    if track.duration:
-                        duration_ms = int(track.duration)
-                        duration_min = duration_ms // 60000
-                        info['duration'] = f"{duration_min}min"
-                    
-                    break
-            
-            return info
-            
         except Exception as e:
             log.error("Error extracting media info: %s", e)
             return {}
+
+        info: Dict[str, str] = {}
+
+        self._extract_video(media_info, info)
+        self._extract_audio(media_info, info)
+        self._extract_general(media_info, info)
+
+        return info
+
+    # ── Per-track extraction ──────────────────────────────────────────────────
+
+    def _extract_video(self, media_info, info: Dict[str, str]):
+        try:
+            tracks = [t for t in media_info.tracks if t.track_type == "Video"]
+        except Exception as e:
+            log.debug("Could not iterate video tracks: %s", e)
+            return
+        if not tracks:
+            return
+
+        track = tracks[0]
+        try:
+            width = _safe_int(getattr(track, "width", None))
+            height = _safe_int(getattr(track, "height", None))
+            if height:
+                if height >= 2160:
+                    resolution = "2160p"
+                elif height >= 1440:
+                    resolution = "1440p"
+                elif height >= 1080:
+                    resolution = "1080p"
+                elif height >= 720:
+                    resolution = "720p"
+                elif height >= 480:
+                    resolution = "480p"
+                else:
+                    resolution = f"{height}p"
+                info["resolution"] = resolution
+                info["vf"] = resolution
+        except Exception as e:
+            log.debug("Could not read video resolution: %s", e)
+
+        try:
+            codec = _safe_str(
+                getattr(track, "codec_id", None)
+                or getattr(track, "codec", None)
+                or getattr(track, "format", None)
+            )
+            if codec:
+                info["vc"] = info["video_codec"] = self._video_codec_label(codec)
+        except Exception as e:
+            log.debug("Could not read video codec: %s", e)
+
+        try:
+            bit_depth = _safe_int(getattr(track, "bit_depth", None))
+            if bit_depth:
+                info["bit_depth"] = f"{bit_depth}bit"
+        except Exception as e:
+            log.debug("Could not read bit depth: %s", e)
+
+    @staticmethod
+    def _video_codec_label(codec: str) -> str:
+        codec_upper = codec.upper()
+        if "AVC" in codec_upper or "H264" in codec_upper or "X264" in codec_upper:
+            return "AVC"
+        if "HEVC" in codec_upper or "H265" in codec_upper or "X265" in codec_upper:
+            return "HEVC"
+        if "AV1" in codec_upper or "AOM" in codec_upper:
+            return "AV1"
+        if "VP9" in codec_upper:
+            return "VP9"
+        if "VP8" in codec_upper:
+            return "VP8"
+        if "VC-1" in codec_upper or "VC1" in codec_upper or "WMV3" in codec_upper:
+            return "VC1"
+        if "MPEG" in codec_upper:
+            return "MPEG"
+        return codec
+
+    def _extract_audio(self, media_info, info: Dict[str, str]):
+        try:
+            tracks = [t for t in media_info.tracks if t.track_type == "Audio"]
+        except Exception as e:
+            log.debug("Could not iterate audio tracks: %s", e)
+            return
+        if not tracks:
+            return
+
+        track = tracks[0]
+
+        try:
+            codec = _safe_str(
+                getattr(track, "codec_id", None)
+                or getattr(track, "codec", None)
+                or getattr(track, "format", None)
+            )
+            commercial = _safe_str(getattr(track, "commercial_name", None)).upper()
+            if codec or commercial:
+                label = self._audio_codec_label(codec, commercial)
+                info["ac"] = info["audio_codec"] = label
+        except Exception as e:
+            log.debug("Could not read audio codec: %s", e)
+
+        try:
+            channels_raw = getattr(track, "channel_s", None)
+            if channels_raw is not None and str(channels_raw).strip():
+                channels = str(channels_raw).strip()
+                channel_map = {"2": "2.0", "6": "5.1", "8": "7.1"}
+                info["channels"] = channel_map.get(channels, channels)
+        except Exception as e:
+            log.debug("Could not read audio channels: %s", e)
+
+        try:
+            bit_rate = _safe_int(getattr(track, "bit_rate", None))
+            if bit_rate:
+                info["audio_bitrate"] = f"{bit_rate // 1000}kbps"
+        except Exception as e:
+            log.debug("Could not read audio bitrate: %s", e)
+
+    @staticmethod
+    def _audio_codec_label(codec: str, commercial: str) -> str:
+        codec_upper = codec.upper()
+        if "TRUEHD" in codec_upper or "TRUE HD" in commercial or "TRUEHD" in commercial:
+            return "TrueHD"
+        if "ATMOS" in commercial:
+            return "Atmos"
+        if ("DTS-HD MA" in commercial or "DTS-HD MASTER" in commercial
+                or ("MA" in commercial and "DTS" in codec_upper)):
+            return "DTS-MA"
+        if "DTS-HD" in commercial or "DTS-HD" in codec_upper or "DTSHD" in codec_upper:
+            return "DTS-HD"
+        if "DTS" in codec_upper:
+            return "DTS"
+        if ("EAC3" in codec_upper or "E-AC" in codec_upper
+                or "E-AC-3" in commercial or "EAC3" in commercial):
+            return "EAC3"
+        if ("AC3" in codec_upper or "AC-3" in commercial
+                or ("DOLBY" in commercial and "PLUS" not in commercial)):
+            return "AC3"
+        if "AAC" in codec_upper:
+            return "AAC"
+        if "MP3" in codec_upper or "MPEG AUDIO" in commercial:
+            return "MP3"
+        if "FLAC" in codec_upper:
+            return "FLAC"
+        if "OPUS" in codec_upper:
+            return "OPUS"
+        if "PCM" in codec_upper or "LPCM" in codec_upper:
+            return "LPCM"
+        return codec
+
+    def _extract_general(self, media_info, info: Dict[str, str]):
+        try:
+            tracks = [t for t in media_info.tracks if t.track_type == "General"]
+        except Exception as e:
+            log.debug("Could not iterate general tracks: %s", e)
+            return
+        if not tracks:
+            return
+
+        track = tracks[0]
+
+        try:
+            file_size = _safe_int(getattr(track, "file_size", None))
+            if file_size:
+                info["file_size"] = f"{file_size // (1024 * 1024)}MB"
+        except Exception as e:
+            log.debug("Could not read file size: %s", e)
+
+        try:
+            duration = _safe_int(getattr(track, "duration", None))
+            if duration:
+                info["duration"] = f"{duration // 60000}min"
+        except Exception as e:
+            log.debug("Could not read duration: %s", e)
