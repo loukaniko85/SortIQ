@@ -54,7 +54,7 @@ app = FastAPI(
     title        = "SortIQ API",
     description  = (
         "REST API for **SortIQ** — the open-source FileBot alternative.\n\n"
-        "Built with ❤ by **loukaniko** with a little help from his LLM.\n\n"
+        "Built with ❤ by **loukaniko**.\n\n"
         "---\n\n"
         "## Quick start\n\n"
         "1. **Set your TMDB key** — `PATCH /api/v1/settings` with `tmdb_api_key`\n"

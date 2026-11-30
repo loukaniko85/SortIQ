@@ -11,7 +11,6 @@
 
 import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files
 
 IS_MACOS   = sys.platform == "darwin"
 IS_WINDOWS = sys.platform == "win32"
@@ -46,8 +45,9 @@ datas.append((str(_version_file), "."))
 # Core Python modules
 datas += [("core", "core"), ("api", "api")]
 
-# PyQt6 Qt plugins and data files
-datas += collect_data_files("PyQt6")
+# Qt plugins/data are collected by PyInstaller's own PyQt6 hook. Adding them
+# again via collect_data_files() duplicates framework symlinks and breaks the
+# macOS .app build (FileExistsError on Versions/Current/...).
 
 # ── Hidden imports ────────────────────────────────────────────────────────────
 hiddenimports = [
