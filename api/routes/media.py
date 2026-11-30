@@ -3,17 +3,30 @@
 """
 
 from __future__ import annotations
-import os
 import hashlib
 import shutil
+import sys
 import time
+from collections import Counter
 from pathlib import Path
-from typing import List
+from typing import Any, List, Tuple
 
 from fastapi import APIRouter, HTTPException
 
-from ..security import validate_path, validate_paths
-from ..models import (
+# ``core`` lives one level above ``api/`` — make it importable when this module
+# is loaded standalone (e.g. ``uvicorn api.app:app`` from the repo root).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.paths import build_destination  # noqa: E402
+
+from ..security import (  # noqa: E402
+    allowed_roots,
+    validate_destination,
+    validate_file,
+    validate_path,
+    validate_paths,
+)
+from ..models import (  # noqa: E402
     MatchRequest, MatchResponse, FileMatchResult, MatchInfo,
     RenameRequest, RenameResponse, RenameResult,
     AutoRenameRequest,
@@ -47,12 +60,20 @@ def _match_info_from_dict(mi: dict) -> MatchInfo:
     return MatchInfo(**{k: v for k, v in mi.items() if k in allowed})
 
 
+def _require_dir(raw: str, label: str = "directory") -> Path:
+    """Validate that *raw* is an existing directory under an allowed root."""
+    d = validate_path(raw, must_exist=True, label=label)
+    if not d.is_dir():
+        raise HTTPException(400, f"{label} is not a directory: {raw}")
+    return d
+
+
 # ── Scan ──────────────────────────────────────────────────────────────────────
 
 @router.post("/scan", response_model=ScanResponse, summary="Scan directory for media files")
 def scan_directory(req: ScanRequest):
     """Recursively scan a directory and return all matching media files."""
-    d = validate_path(req.directory, must_exist=True, label="directory")
+    d = _require_dir(req.directory)
     exts = {
         e.lower() if e.startswith(".") else f".{e.lower()}"
         for e in req.extensions
@@ -73,7 +94,7 @@ def library_stats(req: ScanRequest):
     Return counts and sizes for all media files in a directory, broken down
     by extension and resolution (resolution requires MediaInfo to be installed).
     """
-    d = validate_path(req.directory, must_exist=True, label="directory")
+    d = _require_dir(req.directory)
 
     exts = {
         e.lower() if e.startswith(".") else f".{e.lower()}"
@@ -185,15 +206,21 @@ def match_files(req: MatchRequest):
 
     validate_paths(req.files, label="file")
     for fp in req.files:
-        if not Path(fp).exists():
+        try:
+            src = validate_file(fp, label="file")
+        except HTTPException as exc:
+            results.append(FileMatchResult(file=fp, matched=False,
+                                           error=str(exc.detail)))
+            continue
+        if not src.exists():
             results.append(FileMatchResult(file=fp, matched=False,
                                            error=f"File not found: {fp}"))
             continue
         try:
             # data_source is a DataSource enum — pass its .value (string) to match_file
-            mi = matcher.match_file(fp, req.data_source.value, req.extract_media_info)
+            mi = matcher.match_file(str(src), req.data_source.value, req.extract_media_info)
             if mi:
-                new_name = renamer.generate_new_name(fp, mi, req.naming_scheme)
+                new_name = renamer.generate_new_name(str(src), mi, req.naming_scheme)
                 results.append(FileMatchResult(
                     file       = fp,
                     matched    = True,
@@ -242,42 +269,97 @@ def rename_files(req: RenameRequest):
 
     results: List[RenameResult] = []
     renamed = skipped = conflicts = 0
-    validate_paths(req.files, label="file")
-    if req.output_dir:
-        validate_path(req.output_dir, label="output_dir")
 
+    roots = allowed_roots()
+    out_base = validate_path(req.output_dir, label="output_dir") if req.output_dir else None
+
+    # ── Phase 1: validate every source is an existing regular file ──────────
+    sources: List[Tuple[str, Path]] = []
     for fp in req.files:
-        p = Path(fp)
-        if not p.exists():
-            results.append(RenameResult(original=fp, success=False,
-                                        dry_run=req.dry_run, error="File not found"))
-            skipped += 1
-            continue
         try:
-            mi = matcher.match_file(fp, req.data_source.value)
+            sources.append((fp, validate_file(fp, label="file")))
+        except HTTPException as exc:
+            results.append(RenameResult(original=fp, success=False,
+                                        dry_run=req.dry_run, error=str(exc.detail)))
+            skipped += 1
+
+    source_paths = {str(p) for _, p in sources}
+
+    # ── Phase 2: plan *all* destinations before touching the filesystem ─────
+    # Planning first lets us detect intra-batch collisions (two sources mapping
+    # to the same destination, or a destination that is another source file)
+    # instead of silently overwriting a file the batch still has to move.
+    planned: List[Tuple[str, Path, Any, Path]] = []
+    for fp, p in sources:
+        try:
+            mi = matcher.match_file(str(p), req.data_source.value)
             if not mi:
                 results.append(RenameResult(original=fp, success=False,
                                             dry_run=req.dry_run, error="No match found"))
                 skipped += 1
                 continue
 
-            new_name  = renamer.generate_new_name(fp, mi, req.naming_scheme)
-            dest_base = Path(req.output_dir) if req.output_dir else p.parent
-            dest      = dest_base / new_name
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            new_name  = renamer.generate_new_name(str(p), mi, req.naming_scheme)
+            dest_base = out_base if out_base is not None else p.parent
+            # build_destination sanitises each component, blocks absolute
+            # paths/traversal and checks membership of the allowed roots.
+            dest = build_destination(dest_base, new_name, roots)
+            dest = validate_destination(dest, label="destination")
+        except HTTPException as exc:
+            results.append(RenameResult(original=fp, success=False,
+                                        dry_run=req.dry_run, error=str(exc.detail)))
+            skipped += 1
+            continue
+        except Exception as exc:
+            results.append(RenameResult(original=fp, success=False,
+                                        dry_run=req.dry_run, error=str(exc)))
+            skipped += 1
+            continue
+        planned.append((fp, p, mi, dest))
 
-            if dest.exists() and dest != p and not req.overwrite:
-                results.append(RenameResult(original=fp, destination=str(dest),
-                                            success=False, dry_run=req.dry_run,
-                                            conflict=True))
-                conflicts += 1
-                continue
+    dest_counts = Counter(str(dest) for _, _, _, dest in planned)
+    collisions = {d for d, n in dest_counts.items() if n > 1}
 
+    # ── Phase 3: execute ────────────────────────────────────────────────────
+    for fp, p, mi, dest in planned:
+        key = str(dest)
+
+        if key in collisions:
+            results.append(RenameResult(original=fp, destination=key,
+                                        success=False, dry_run=req.dry_run,
+                                        conflict=True,
+                                        error="Multiple files map to the same destination"))
+            conflicts += 1
+            continue
+
+        # Never let a rename clobber a different file that this batch still
+        # has to move — even when overwrite=True was requested.
+        if key != str(p) and key in source_paths:
+            results.append(RenameResult(original=fp, destination=key,
+                                        success=False, dry_run=req.dry_run,
+                                        conflict=True,
+                                        error="Destination is another source file in this batch"))
+            conflicts += 1
+            continue
+
+        if dest.exists() and dest != p and not req.overwrite:
+            results.append(RenameResult(original=fp, destination=key,
+                                        success=False, dry_run=req.dry_run,
+                                        conflict=True))
+            conflicts += 1
+            continue
+
+        try:
             if not req.dry_run:
-                if req.operation == FileOperation.COPY:
-                    shutil.copy2(fp, str(dest))
-                else:
-                    shutil.move(fp, str(dest))
+                if dest != p:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    # Re-resolve immediately before the write so a symlinked
+                    # parent cannot move the file outside the sandbox.
+                    dest = validate_destination(dest, label="destination")
+                    if req.operation == FileOperation.COPY:
+                        shutil.copy2(str(p), str(dest))
+                    else:
+                        shutil.move(str(p), str(dest))
 
                 if artwork_dl:
                     try:
@@ -327,7 +409,7 @@ def auto_rename(req: AutoRenameRequest):
     For large directories use **POST /jobs** with a directory path instead,
     which runs asynchronously and doesn't block the HTTP connection.
     """
-    d = validate_path(req.directory, must_exist=True, label="directory")
+    d = _require_dir(req.directory)
     if req.output_dir:
         validate_path(req.output_dir, label="output_dir")
 
@@ -378,21 +460,24 @@ def generate_checksums(req: ChecksumRequest):
 
     validate_paths(req.files, label="file")
     for fp in req.files:
-        p = Path(fp)
-        if not p.exists():
+        try:
+            p = validate_file(fp, label="file")
+        except HTTPException as exc:
             results.append(ChecksumResult(file=fp, algorithm=req.algorithm,
-                                          error="File not found"))
+                                          error=str(exc.detail)))
             continue
         try:
             h = hashlib.new(alg)
-            with open(fp, "rb") as fh:
+            with open(p, "rb") as fh:
                 for chunk in iter(lambda: fh.read(65536), b""):
                     h.update(chunk)
             checksum = h.hexdigest()
             sfv_file = None
             if req.save_sfv:
                 ext_map = {"md5": ".md5", "sha1": ".sha1", "sha256": ".sha256"}
-                sfv_path = p.with_suffix(ext_map.get(alg, f".{alg}"))
+                sfv_path = validate_destination(
+                    p.with_suffix(ext_map.get(alg, f".{alg}")), label="sfv_file"
+                )
                 sfv_path.write_text(f"{checksum}  {p.name}\n")
                 sfv_file = str(sfv_path)
             results.append(ChecksumResult(

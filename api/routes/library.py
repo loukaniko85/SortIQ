@@ -1,16 +1,27 @@
 """
 /api/v1/presets  — naming scheme preset management
 /api/v1/history  — rename history, undo, redo
+
+Undo/redo replays paths that were persisted to ``history.json``, i.e. data
+that is *not* trusted input. Every path is therefore re-validated against the
+configured allowed roots before any filesystem operation, destinations are
+checked for existing files (undo/redo never overwrite), and a failed replay
+rewinds the history cursor with ``revert_undo()`` / ``revert_redo()`` so the
+entry can be retried.
 """
 
 from __future__ import annotations
 import shutil
 from pathlib import Path
-from fastapi import APIRouter, HTTPException
+from typing import Tuple
+
+from fastapi import APIRouter, HTTPException, Query
+
 from ..models import (
     PresetsResponse, PresetEntry, PresetCreateRequest,
     HistoryResponse, HistoryEntry, UndoRedoResponse,
 )
+from ..security import validate_destination, validate_path
 
 presets_router = APIRouter(prefix="/presets", tags=["Presets"])
 history_router = APIRouter(prefix="/history", tags=["History"])
@@ -34,6 +45,23 @@ def _hist():
         from core.history import RenameHistory
         _rename_history = RenameHistory()
     return _rename_history
+
+
+def _validated_pair(op: dict, src_key: str, dest_key: str) -> Tuple[Path, Path]:
+    """Validate the two paths stored in a history entry.
+
+    Both paths must live under an allowed root (``history.json`` is user-
+    writable data, so it cannot be trusted). ``HTTPException`` is raised for
+    a violation and converted to a failure response by the callers.
+    """
+    src  = validate_path(op.get(src_key) or "",  label=f"history {src_key}")
+    dest = validate_path(op.get(dest_key) or "", label=f"history {dest_key}")
+    return src, dest
+
+
+def _op_kind(op: dict) -> str:
+    """Return the recorded operation kind, defaulting to a plain move."""
+    return (op.get("operation") or "move").lower()
 
 
 # ── Presets ───────────────────────────────────────────────────────────────────
@@ -76,7 +104,7 @@ def delete_preset(name: str):
 
 @history_router.get("", response_model=HistoryResponse,
                     summary="Get rename history")
-def get_history(limit: int = 50):
+def get_history(limit: int = Query(50, ge=1, le=500)):
     """Return the last N rename operations with undo/redo availability."""
     h = _hist()
     ops = h.get_last_operations(limit)
@@ -93,38 +121,65 @@ def get_history(limit: int = 50):
                      summary="Undo the last rename operation")
 def undo_rename():
     """
-    Reverse the most recent rename by moving the file back to its original path.
+    Reverse the most recent rename operation.
 
-    The file must still exist at its current (renamed) location.
+    * ``move`` — the file is moved back to its original path.
+    * ``copy`` — the copy is deleted; the original file is never touched.
+
+    The source must still exist, and the destination must not already exist
+    (undo never overwrites a file). On failure the history cursor is restored
+    with ``revert_undo()`` so the operation can be retried.
     """
     h = _hist()
     op = h.undo()
     if not op:
         return UndoRedoResponse(success=False, message="Nothing to undo")
 
-    src  = Path(op["new_path"])
-    dest = Path(op["original_path"])
-
-    if not src.exists():
+    def _fail(message: str) -> UndoRedoResponse:
+        h.revert_undo()
         return UndoRedoResponse(
-            success=False,
-            operation=HistoryEntry(**op),
-            message=f"File no longer exists at renamed path: {src}",
+            success=False, operation=HistoryEntry(**op), message=message,
         )
+
     try:
+        src, dest = _validated_pair(op, "new_path", "original_path")
+    except HTTPException as exc:
+        return _fail(f"Undo refused: {exc.detail}")
+
+    try:
+        if _op_kind(op) == "copy":
+            # Undo of a copy removes the copy; the original stays where it is.
+            if not src.is_file():
+                return _fail(f"Copy no longer exists at: {src}")
+            src.unlink()
+            return UndoRedoResponse(
+                success=True,
+                operation=HistoryEntry(**op),
+                message=f"Removed copy: {src.name}",
+            )
+
+        if not src.is_file():
+            return _fail(f"File no longer exists at renamed path: {src}")
+
+        if dest.exists() and dest != src:
+            return _fail(f"Refusing to overwrite existing file: {dest}")
+
         dest.parent.mkdir(parents=True, exist_ok=True)
+        # Re-validate the final resolved destination just before the move.
+        dest = validate_destination(dest, label="destination")
+        if dest.exists() and dest != src:
+            return _fail(f"Refusing to overwrite existing file: {dest}")
+
         shutil.move(str(src), str(dest))
         return UndoRedoResponse(
             success=True,
             operation=HistoryEntry(**op),
             message=f"Undone: {src.name} → {dest.name}",
         )
+    except HTTPException as exc:
+        return _fail(f"Undo refused: {exc.detail}")
     except Exception as exc:
-        return UndoRedoResponse(
-            success=False,
-            operation=HistoryEntry(**op),
-            message=f"Undo failed: {exc}",
-        )
+        return _fail(f"Undo failed: {exc}")
 
 
 @history_router.post("/redo", response_model=UndoRedoResponse,
@@ -133,36 +188,59 @@ def redo_rename():
     """
     Re-apply a rename that was previously undone.
 
-    The file must still exist at its original (undone) location.
+    * ``move`` — the file is moved to the recorded destination again.
+    * ``copy`` — the file is copied again, leaving the original in place.
+
+    The source must still exist and the destination must not already exist
+    (redo never overwrites a file). On failure the history cursor is restored
+    with ``revert_redo()`` so the operation can be retried.
     """
     h = _hist()
     op = h.redo()
     if not op:
         return UndoRedoResponse(success=False, message="Nothing to redo")
 
-    src  = Path(op["original_path"])
-    dest = Path(op["new_path"])
-
-    if not src.exists():
+    def _fail(message: str) -> UndoRedoResponse:
+        h.revert_redo()
         return UndoRedoResponse(
-            success=False,
-            operation=HistoryEntry(**op),
-            message=f"File no longer exists at original path: {src}",
+            success=False, operation=HistoryEntry(**op), message=message,
         )
+
     try:
+        src, dest = _validated_pair(op, "original_path", "new_path")
+    except HTTPException as exc:
+        return _fail(f"Redo refused: {exc.detail}")
+
+    try:
+        if not src.is_file():
+            return _fail(f"File no longer exists at original path: {src}")
+
+        if dest.exists() and dest != src:
+            return _fail(f"Refusing to overwrite existing file: {dest}")
+
         dest.parent.mkdir(parents=True, exist_ok=True)
+        dest = validate_destination(dest, label="destination")
+        if dest.exists() and dest != src:
+            return _fail(f"Refusing to overwrite existing file: {dest}")
+
+        if _op_kind(op) == "copy":
+            shutil.copy2(str(src), str(dest))
+            return UndoRedoResponse(
+                success=True,
+                operation=HistoryEntry(**op),
+                message=f"Redone (copy): {src.name} → {dest.name}",
+            )
+
         shutil.move(str(src), str(dest))
         return UndoRedoResponse(
             success=True,
             operation=HistoryEntry(**op),
             message=f"Redone: {src.name} → {dest.name}",
         )
+    except HTTPException as exc:
+        return _fail(f"Redo refused: {exc.detail}")
     except Exception as exc:
-        return UndoRedoResponse(
-            success=False,
-            operation=HistoryEntry(**op),
-            message=f"Redo failed: {exc}",
-        )
+        return _fail(f"Redo failed: {exc}")
 
 
 @history_router.delete("", status_code=204, summary="Clear all rename history")

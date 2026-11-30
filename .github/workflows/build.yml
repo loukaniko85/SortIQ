@@ -1,27 +1,70 @@
-# Build AppImage and Docker image on push/release
+# Build AppImage, Windows, macOS and Docker image on push/release
 name: Build
 
 on:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
   release:
     types: [published]
   workflow_dispatch:
 
-# Top-level permissions ensure the GITHUB_TOKEN is minted with packages:write
-# so GHCR accepts the push. Job-level overrides alone are not always sufficient.
+# Least privilege by default: read-only token for every job.
+# Jobs that need more request it explicitly below (release uploads need
+# `contents: write`, the GHCR push needs `packages: write`).
 permissions:
   contents: read
-  packages: write
+
+# One run per ref: a new push supersedes an in-flight build, while release
+# builds are never cancelled by a later PR.
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
+  # ── Tests ──────────────────────────────────────────────────────────────────
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # requirements-dev.txt carries the test-only dependencies. If it is
+          # missing (or PyQt6 cannot be installed for this interpreter), fall
+          # back to the minimal runtime set so the suite still runs.
+          pip install -r requirements.txt -r requirements-dev.txt pytest \
+            || pip install requests pymediainfo mutagen fastapi uvicorn pydantic pytest httpx
+
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SORTIQ_AUTH_DISABLED: "1"
+        run: python -m pytest -q
+
   # ── AppImage ───────────────────────────────────────────────────────────────
   appimage:
     name: Build AppImage
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write      # softprops/action-gh-release uploads assets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,6 +104,8 @@ jobs:
   windows:
     name: Build Windows .exe
     runs-on: windows-latest
+    permissions:
+      contents: write      # softprops/action-gh-release uploads assets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -107,6 +152,8 @@ jobs:
     # macos-14 is Apple Silicon (arm64). Produces arm64-native app;
     # Rosetta 2 runs it transparently on Intel Macs.
     runs-on: macos-14
+    permissions:
+      contents: write      # softprops/action-gh-release uploads assets
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -147,14 +194,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ── Docker ─────────────────────────────────────────────────────────────────
-  # ── Docker ─────────────────────────────────────────────────────────────────
   docker:
     name: Build and push Docker image
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
-
+      packages: write      # GHCR push — scoped to this job only
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -162,7 +207,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Only log in / push from trusted events: a fork PR must not be able to
+      # reach the registry (and the token is read-only there anyway).
       - name: Log in to Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -176,7 +224,6 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ github.repository }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=
@@ -195,6 +242,7 @@ jobs:
 
       # --entrypoint python3 overrides /entrypoint.sh to run Python directly
       # (without it, passing python3 as an arg starts the full GUI stack).
+      # The image's USER is `sortiq`, which is all the smoke test needs.
       # Shell timeout 60 kills the container if any import blocks on DBus.
       - name: Smoke test — PyQt6 + core modules
         run: |
@@ -215,6 +263,7 @@ jobs:
           from core.presets import PresetManager
           from core.artwork import ArtworkDownloader
           from core.media_info import MediaInfoExtractor
+          from core.paths import build_destination, is_within
           print('All core modules OK')
           "
 
