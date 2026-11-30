@@ -9,10 +9,20 @@
 set -e
 
 APP_NAME="SortIQ"
-APP_VERSION="1.3"
 ARCH="x86_64"
 PYTHON_VERSION="3.11"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION_FILE="${SCRIPT_DIR}/VERSION"
+
+if [ ! -s "${VERSION_FILE}" ]; then
+    echo "ERROR: VERSION file missing or empty: ${VERSION_FILE}"
+    exit 1
+fi
+APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
+if [ -z "${APP_VERSION}" ]; then
+    echo "ERROR: VERSION file is empty: ${VERSION_FILE}"
+    exit 1
+fi
 
 echo "═══════════════════════════════════════════════════════════"
 echo "  Building $APP_NAME $APP_VERSION AppImage"
@@ -141,7 +151,10 @@ APP_INSTALL="${APP_DIR}/usr/share/sortiq"
 mkdir -p "${APP_INSTALL}"
 rsync -a \
     --exclude='*.pyc' --exclude='__pycache__' \
-    --exclude='.git' --exclude='*.AppImage' \
+    --exclude='.git' --exclude='.github' --exclude='.claude' \
+    --exclude='.pytest_cache' --exclude='.coverage' \
+    --exclude='tests' --exclude='*.log' \
+    --exclude='*.AppImage' --exclude='*.dmg' --exclude='*.zip' \
     --exclude='build_appimage*.sh' \
     --exclude='squashfs-root' \
     "${SCRIPT_DIR}/" "${APP_INSTALL}/"
@@ -248,11 +261,19 @@ cd "${SCRIPT_DIR}"
 APPIMAGETOOL="${TOOL_DIR}/squashfs-root/AppRun"
 [ -x "${APPIMAGETOOL}" ] || { echo "ERROR: appimagetool extraction failed"; rm -rf "${TOOL_DIR}"; exit 1; }
 
-ARCH="${ARCH}" "${APPIMAGETOOL}" "${APP_DIR}" "${OUTPUT}" 2>&1
-BUILD_EXIT=$?
+# `set -e` would otherwise abort before BUILD_EXIT is captured. Run the tool in
+# an `if` so a failure is recorded and reported with a useful error message.
+if ARCH="${ARCH}" "${APPIMAGETOOL}" "${APP_DIR}" "${OUTPUT}" 2>&1; then
+    BUILD_EXIT=0
+else
+    BUILD_EXIT=$?
+fi
 rm -rf "${TOOL_DIR}"
 
-[ "${BUILD_EXIT}" -ne 0 ] && { echo "ERROR: appimagetool exited ${BUILD_EXIT}"; exit "${BUILD_EXIT}"; }
+if [ "${BUILD_EXIT}" -ne 0 ]; then
+    echo "ERROR: appimagetool exited ${BUILD_EXIT}"
+    exit "${BUILD_EXIT}"
+fi
 
 chmod +x "${OUTPUT}"
 echo ""

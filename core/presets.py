@@ -83,15 +83,35 @@ class PresetManager:
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def _load(self):
-        if os.path.exists(self.presets_file):
-            try:
-                data = json.loads(Path(self.presets_file).read_text())
-                # Strip out any old built-ins that were previously saved as user presets
-                self._user_presets = {k: v for k, v in data.items()
-                                      if k not in _BUILTIN_PRESETS}
-            except Exception as e:
-                log.warning("Failed to load presets from %s: %s", self.presets_file, e)
-                self._user_presets = {}
+        if not os.path.exists(self.presets_file):
+            return
+        try:
+            raw = json.loads(Path(self.presets_file).read_text(encoding="utf-8"))
+        except Exception as e:
+            log.warning("Failed to load presets from %s: %s", self.presets_file, e)
+            self._user_presets = {}
+            return
+
+        if not isinstance(raw, dict):
+            log.warning(
+                "Presets file %s is not a JSON object — ignoring",
+                self.presets_file,
+            )
+            self._user_presets = {}
+            return
+
+        # Keep *all* user presets, including ones that override a built-in
+        # name (the user's version deliberately wins in `presets`).
+        user_presets: Dict[str, str] = {}
+        for name, scheme in raw.items():
+            if not isinstance(name, str) or not name.strip():
+                log.warning("Skipping preset with invalid name: %r", name)
+                continue
+            if not isinstance(scheme, str) or not scheme.strip():
+                log.warning("Skipping preset %r: invalid scheme %r", name, scheme)
+                continue
+            user_presets[name] = scheme
+        self._user_presets = user_presets
 
     def _save(self):
         try:

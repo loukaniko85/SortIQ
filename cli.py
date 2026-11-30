@@ -14,15 +14,18 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Dict, List
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from core.duplicate_finder import VIDEO_EXTENSIONS  # single source of truth
 from core.matcher import MediaMatcher
-from core.renamer import FileRenamer
+from core.paths import build_destination
+from core.renamer import FileRenamer, validate_scheme
 
-MEDIA_EXTENSIONS = frozenset(
-    {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".flv", ".wmv"}
-)
+# Same set the duplicate finder uses, so "media file" means the same thing
+# everywhere in the tool.
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS
 
 
 def collect_files(input_path: Path, recursive: bool) -> list:
@@ -39,6 +42,14 @@ def collect_files(input_path: Path, recursive: bool) -> list:
     )
 
 
+def _path_key(path) -> str:
+    """Case-normalised, symlink-resolved key used for collision detection."""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="SortIQ CLI — match and rename media files",
@@ -47,9 +58,9 @@ def main():
 Naming scheme tokens:
   {n}       Title
   {y}       Year
-  {s}       Season  (S01)
-  {e}       Episode (E01 or E01-E03 for ranges)
-  {s00e00}  Season+episode combined (S01E01)
+  {s}       Season number only (01, 02 …)
+  {e}       Episode number or range (E01, E01-E03)
+  {s00e00}  Season+episode combined (S01E01, S01E01-E03)
   {t}       Episode title
   {vf}      Resolution (1080p)
   {vc}      Video codec (x265)
@@ -77,7 +88,10 @@ Examples:
         "--source",
         choices=["TheMovieDB", "TheTVDB", "AniDB"],
         default="TheMovieDB",
-        help="Metadata source (default: TheMovieDB; TheTVDB and AniDB use TMDB as backend)",
+        help=(
+            "Metadata source (default: TheMovieDB). AniDB is used when enabled "
+            "in settings and falls back to TMDB when unavailable."
+        ),
     )
     parser.add_argument(
         "--operation",
@@ -99,6 +113,14 @@ Examples:
     )
     args = parser.parse_args()
 
+    unknown = validate_scheme(args.scheme)
+    if unknown:
+        print(
+            "Warning: unknown naming token(s) will be removed: "
+            + ", ".join("{" + token + "}" for token in unknown),
+            file=sys.stderr,
+        )
+
     input_path = Path(args.input)
     if not input_path.exists():
         print(f"Error: input path does not exist: {input_path}", file=sys.stderr)
@@ -112,9 +134,13 @@ Examples:
     print(f"Found {len(files)} file(s). Matching against {args.source}…\n")
 
     matcher = MediaMatcher()
+    matcher.set_language(args.language)
     renamer = FileRenamer(args.scheme)
 
     success = error = skip = 0
+
+    # ── Phase 1: match + plan (no filesystem changes) ─────────────────────────
+    planned: List[Dict] = []
     for fp in files:
         basename = os.path.basename(fp)
         try:
@@ -129,13 +155,66 @@ Examples:
             skip += 1
             continue
 
-        new_name = renamer.generate_new_name(fp, mi, args.scheme)
+        try:
+            new_name = renamer.generate_new_name(fp, mi, args.scheme)
+        except Exception as exc:
+            print(f"  ✗  {basename}  →  naming error: {exc}", file=sys.stderr)
+            error += 1
+            continue
+
         src = Path(fp)
         dest_base = Path(args.output) if args.output else src.parent
-        dest = dest_base / new_name
+        try:
+            dest = build_destination(dest_base, new_name, allowed_roots=[dest_base])
+        except ValueError as exc:
+            print(f"  ✗  {basename}  →  unsafe destination: {exc}", file=sys.stderr)
+            error += 1
+            continue
 
+        planned.append({
+            "src": src,
+            "match_info": mi,
+            "dest": dest,
+            "basename": basename,
+            "same_file": _path_key(dest) == _path_key(src),
+            "error": None,
+        })
+
+    # ── Intra-batch collision detection (before any move/copy) ────────────────
+    dest_counts: Dict[str, int] = {}
+    for item in planned:
+        key = _path_key(item["dest"])
+        dest_counts[key] = dest_counts.get(key, 0) + 1
+
+    source_keys = {_path_key(item["src"]): item["src"] for item in planned}
+    for item in planned:
+        dest_key = _path_key(item["dest"])
+        if not item["same_file"] and dest_counts.get(dest_key, 0) > 1:
+            item["error"] = "multiple input files map to the same destination"
+        elif (
+            not item["same_file"]
+            and dest_key in source_keys
+            and _path_key(source_keys[dest_key]) != _path_key(item["src"])
+        ):
+            item["error"] = "destination is another input file in this batch"
+
+    # ── Phase 2: execute ──────────────────────────────────────────────────────
+    for item in planned:
+        src: Path = item["src"]
+        dest: Path = item["dest"]
         tag = "[DRY RUN] " if args.dry_run else ""
-        print(f"  ✓  {basename}")
+
+        if item["error"]:
+            print(f"  ✗  {item['basename']}  →  {item['error']}", file=sys.stderr)
+            error += 1
+            continue
+
+        if item["same_file"]:
+            print(f"  =  {item['basename']}  →  already in place")
+            skip += 1
+            continue
+
+        print(f"  ✓  {item['basename']}")
         print(f"     → {dest}")
 
         if args.dry_run:
@@ -143,11 +222,11 @@ Examples:
             continue
 
         try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() and dest != src:
+            if dest.exists():
                 print(f"     ⚠  skipped — destination exists: {dest.name}")
                 skip += 1
                 continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if args.operation == "copy":
                 shutil.copy2(str(src), str(dest))
             else:

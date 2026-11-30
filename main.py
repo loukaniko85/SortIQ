@@ -7,6 +7,7 @@ import sys
 import base64
 import os
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -29,6 +30,19 @@ from PyQt6.QtGui import (
 # ── Settings persistence ──────────────────────────────────────────────────────
 SETTINGS_PATH = Path.home() / ".sortiq" / "settings.json"
 
+def api_headers() -> dict:
+    """Headers for the local REST API (auth is on by default in Docker)."""
+    key = os.environ.get("SORTIQ_API_KEY", "").strip()
+    return {"X-Api-Key": key} if key else {}
+
+
+def app_version() -> str:
+    """Single source of truth: the VERSION file next to this script."""
+    try:
+        return (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
+    except Exception:
+        return "1.3"
+
 def load_settings() -> dict:
     # Migrate settings from old ~/.mediarenamer path (pre-SortIQ installs)
     _old_path = Path.home() / ".mediarenamer" / "settings.json"
@@ -47,13 +61,22 @@ def load_settings() -> dict:
     return {}
 
 def save_settings(data: dict):
-    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Write with owner-only permissions (0o600) so API keys are not world-readable.
-    # Use os.open to set mode atomically on creation; on existing files chmod after.
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # API keys must never be world-readable — enforce 0600 on new *and* existing
+    # files (migrated settings.json may have been copied with looser permissions).
     text = json.dumps(data, indent=2)
     fd = os.open(str(SETTINGS_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        os.chmod(SETTINGS_PATH.parent, 0o700)
+    except OSError:
+        pass
 
 _s = load_settings()
 for _env, _key in [
@@ -64,9 +87,20 @@ for _env, _key in [
     if _s.get(_key):
         os.environ.setdefault(_env, _s[_key])
 
+for _env, _key in [
+    ("SORTIQ_LANGUAGE",       "language"),
+    ("ANIDB_CLIENT",          "anidb_client"),
+    ("ANIDB_CLIENTVER",       "anidb_clientver"),
+    ("ANIDB_USERNAME",        "anidb_username"),
+    ("ANIDB_PASSWORD",        "anidb_password"),
+]:
+    if _s.get(_key):
+        os.environ.setdefault(_env, str(_s[_key]))
+
 try:
     from core.matcher import MediaMatcher
-    from core.renamer import FileRenamer
+    from core.renamer import FileRenamer, validate_scheme
+    from core.paths import build_destination, is_within
     from core.subtitle_fetcher import SubtitleFetcher
     from core.history import RenameHistory
     from core.presets import PresetManager
@@ -75,7 +109,8 @@ try:
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from core.matcher import MediaMatcher
-    from core.renamer import FileRenamer
+    from core.renamer import FileRenamer, validate_scheme
+    from core.paths import build_destination, is_within
     from core.subtitle_fetcher import SubtitleFetcher
     from core.history import RenameHistory
     from core.presets import PresetManager
@@ -354,7 +389,7 @@ class RenameWorker(QThread):
     progress           = pyqtSignal(int)
     status             = pyqtSignal(str)
     finished           = pyqtSignal(bool, str)
-    operation_complete = pyqtSignal(str, str, dict)
+    operation_complete = pyqtSignal(str, str, dict, str)
 
     def __init__(self, files, matches, output_dir, naming_scheme,
                  download_artwork=False, write_metadata=False,
@@ -369,109 +404,139 @@ class RenameWorker(QThread):
         self.on_conflict=on_conflict
 
     def run(self):
+        from collections import Counter
         try:
             renamer     = FileRenamer(self.naming_scheme)
             artwork_dl  = ArtworkDownloader() if (self.download_artwork or self.download_fanart) else None
             meta_wr     = MetadataWriter()    if self.write_metadata   else None
             nfo_wr      = NFOWriter()         if self.write_nfo        else None
-            total       = len(self.files)
+            total       = max(len(self.files), 1)
             renamed     = 0
             skipped     = 0
             conflicts   = 0
 
             mode_label = "DRY RUN" if self.dry_run else ("COPY" if self.copy_mode else "MOVE")
+            operation  = "copy" if self.copy_mode else "move"
 
-            for i, (fp, mi) in enumerate(zip(self.files, self.matches)):
+            # Plan every destination first so a batch cannot destroy one of its
+            # own source files via an intra-batch collision.
+            planned = []
+            for fp, mi in zip(self.files, self.matches):
                 if not mi:
+                    continue
+                try:
+                    new_name = renamer.generate_new_name(fp, mi, self.naming_scheme)
+                    dest_base = Path(self.output_dir) if self.output_dir else Path(fp).parent
+                    dest = build_destination(dest_base, new_name)
+                except Exception as exc:
+                    skipped += 1
+                    self.status.emit(f"\u2717  Invalid destination for {os.path.basename(fp)} \u2014 {exc}")
+                    continue
+                planned.append((fp, mi, dest))
+
+            dest_counts = Counter(str(dest) for _, _, dest in planned)
+            collisions = {d for d, count in dest_counts.items() if count > 1}
+
+            for i, (fp, mi, dest) in enumerate(planned):
+                src = Path(fp).resolve()
+                label = os.path.basename(fp)
+
+                if str(dest) in collisions:
+                    conflicts += 1
+                    self.status.emit(
+                        f"\u26a0  [{mode_label}] Two files map to {dest.name} \u2014 skipped"
+                    )
                     self.progress.emit(int((i+1)/total*100))
                     continue
 
-                new_name  = renamer.generate_new_name(fp, mi, self.naming_scheme)
-                dest_base = Path(self.output_dir) if self.output_dir else Path(fp).parent
-                dest      = dest_base / new_name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-
-                if dest.exists() and dest != Path(fp):
+                if dest.exists() and dest != src:
                     if self.on_conflict == "skip":
                         conflicts += 1
-                        self.status.emit(f"\u26a0  [{mode_label}] Conflict skipped — exists: {dest.name}")
+                        self.status.emit(f"\u26a0  [{mode_label}] Conflict skipped \u2014 exists: {dest.name}")
                         self.progress.emit(int((i+1)/total*100))
                         continue
-                    elif self.on_conflict == "suffix":
-                        # Make unique: add (1), (2)… before extension
-                        stem = dest.stem; sfx = dest.suffix; parent = dest.parent
+                    if self.on_conflict == "suffix":
+                        stem, sfx, parent = dest.stem, dest.suffix, dest.parent
                         n = 1
-                        while dest.exists() and dest != Path(fp):
-                            dest = parent / f"{stem} ({n}){sfx}"; n += 1
-                    # on_conflict == "overwrite": fall through
+                        while dest.exists() and dest != src:
+                            dest = parent / f"{stem} ({n}){sfx}"
+                            n += 1
 
                 if self.dry_run:
-                    self.status.emit(f"\u25b6  [DRY RUN] {os.path.basename(fp)} \u2192 {dest.name}")
+                    # Dry run must not touch the filesystem at all.
+                    self.status.emit(f"\u25b6  [DRY RUN] {label} \u2192 {dest.name}")
                     renamed += 1
                     self.progress.emit(int((i+1)/total*100))
                     continue
 
                 try:
-                    if self.copy_mode:
-                        shutil.copy2(fp, str(dest))
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if operation == "copy":
+                        if dest == src:
+                            self.status.emit(f"\u2713  [COPY] {label} \u2014 already in place")
+                        else:
+                            shutil.copy2(src, str(dest))
                     else:
-                        shutil.move(fp, str(dest))
+                        if dest == src:
+                            self.status.emit(f"\u2713  [MOVE] {label} \u2014 already in place")
+                        else:
+                            shutil.move(str(src), str(dest))
 
                     renamed += 1
-                    self.status.emit(f"\u2713  [{mode_label}] {os.path.basename(fp)} \u2192 {dest.name}")
+                    self.status.emit(f"\u2713  [{mode_label}] {label} \u2192 {dest.name}")
+                    # Record the operation immediately: a later sidecar failure
+                    # must not make the move un-undoable.
+                    if dest != src:
+                        self.operation_complete.emit(str(src), str(dest), mi, operation)
 
                     poster_path = None
                     if artwork_dl:
-                        if self.download_artwork:
-                            p = artwork_dl.download_poster(mi, str(dest.parent))
-                            if p:
-                                poster_path = p
-                                self.status.emit(f"   \U0001f5bc  Poster: {os.path.basename(p)}")
-                                # Also save Kodi/Jellyfin standard name: folder.jpg
-                                kodi_poster = dest.parent / "folder.jpg"
-                                if not kodi_poster.exists():
-                                    try:
+                        try:
+                            if self.download_artwork:
+                                p = artwork_dl.download_poster(mi, str(dest.parent))
+                                if p:
+                                    poster_path = p
+                                    self.status.emit(f"   \U0001f5bc  Poster: {os.path.basename(p)}")
+                                    kodi_poster = dest.parent / "folder.jpg"
+                                    if not kodi_poster.exists():
                                         shutil.copy2(p, str(kodi_poster))
-                                    except Exception:
-                                        pass
-                        if self.download_fanart:
-                            fa = artwork_dl.download_fanart(mi, str(dest.parent))
-                            if fa:
-                                # Also save as standard fanart.jpg
-                                kodi_fanart = dest.parent / "fanart.jpg"
-                                if not kodi_fanart.exists():
-                                    try:
+                            if self.download_fanart:
+                                fa = artwork_dl.download_fanart(mi, str(dest.parent))
+                                if fa:
+                                    kodi_fanart = dest.parent / "fanart.jpg"
+                                    if not kodi_fanart.exists():
                                         shutil.copy2(fa, str(kodi_fanart))
-                                    except Exception:
-                                        pass
-                                self.status.emit(f"   \U0001f304  Fanart: {os.path.basename(fa)}")
+                                    self.status.emit(f"   \U0001f304  Fanart: {os.path.basename(fa)}")
+                        except Exception as exc:
+                            self.status.emit(f"   \u26a0  Artwork failed: {exc}")
 
                     if meta_wr:
-                        if meta_wr.write_metadata(str(dest), mi, poster_path):
-                            self.status.emit(f"   \U0001f3f7  Metadata written")
+                        try:
+                            if meta_wr.write_metadata(str(dest), mi, poster_path):
+                                self.status.emit("   \U0001f3f7  Metadata written")
+                        except Exception as exc:
+                            self.status.emit(f"   \u26a0  Metadata failed: {exc}")
 
                     if nfo_wr:
-                        nfo = nfo_wr.write(str(fp), mi, str(dest))
-                        if nfo:
-                            self.status.emit(f"   \U0001f4c4  NFO: {os.path.basename(nfo)}")
-                        # Write tvshow.nfo in show root if it's a TV episode.
-                        # Hierarchical scheme (Show/Season XX/file.mkv) → go up 2 levels.
-                        # Flat scheme (outdir/file.mkv) → go up 1 level.
-                        if mi.get("type") == "tv":
-                            parent_name = dest.parent.name.lower()
-                            if parent_name.startswith("season") or parent_name.startswith("s0"):
-                                show_dir = dest.parent.parent
-                            else:
-                                show_dir = dest.parent
-                            tvshow_nfo = show_dir / "tvshow.nfo"
-                            if not tvshow_nfo.exists():
-                                nfo_wr.write_tvshow(str(show_dir), mi)
-
-                    self.operation_complete.emit(fp, str(dest), mi)
+                        try:
+                            nfo = nfo_wr.write(str(dest), mi, str(dest))
+                            if nfo:
+                                self.status.emit(f"   \U0001f4c4  NFO: {os.path.basename(nfo)}")
+                            if mi.get("type") == "tv":
+                                parent_name = dest.parent.name.lower()
+                                if parent_name.startswith("season") or parent_name.startswith("s0"):
+                                    show_dir = dest.parent.parent
+                                else:
+                                    show_dir = dest.parent
+                                tvshow_nfo = show_dir / "tvshow.nfo"
+                                if not tvshow_nfo.exists():
+                                    nfo_wr.write_tvshow(str(show_dir), mi)
+                        except Exception as exc:
+                            self.status.emit(f"   \u26a0  NFO failed: {exc}")
 
                 except Exception as e:
                     skipped += 1
-                    self.status.emit(f"\u2717  Failed: {os.path.basename(fp)} — {e}")
+                    self.status.emit(f"\u2717  Failed: {label} \u2014 {e}")
 
                 self.progress.emit(int((i+1)/total*100))
 
@@ -567,6 +632,53 @@ class SettingsDialog(QDialog):
         layout.addLayout(btns)
         tabs.addTab(keys_widget, "\U0001f511  API Keys")
 
+        # ── Matching tab ──────────────────────────────────────────────────────
+        match_widget = QWidget()
+        mv = QVBoxLayout(match_widget)
+        mv.setSpacing(16); mv.setContentsMargins(28, 24, 28, 20)
+
+        lang_row = QHBoxLayout()
+        lang_lbl = QLabel("Metadata language")
+        lang_lbl.setStyleSheet("color:#9CA3AF; font-weight:600; font-size:12px; min-width:180px;")
+        self.language_combo = QComboBox()
+        self.language_combo.addItems(["en", "fr", "es", "de", "it", "ja", "ko", "zh", "pt", "ru"])
+        lang_row.addWidget(lang_lbl); lang_row.addWidget(self.language_combo)
+        mv.addLayout(lang_row)
+        lang_note = QLabel("Language used for TMDB titles and overviews.")
+        lang_note.setStyleSheet("color:#6B7280; font-size:11px;")
+        mv.addWidget(lang_note)
+
+        mv.addWidget(self._hsep())
+        pat_lbl = QLabel("Custom filename patterns (one per line: name: regex)")
+        pat_lbl.setStyleSheet("color:#9CA3AF; font-weight:600; font-size:12px;")
+        mv.addWidget(pat_lbl)
+        self.patterns_edit = QTextEdit()
+        self.patterns_edit.setPlaceholderText(
+            "Anime: \\[.*?\\]\\s*(?P<title>.+?)\\s*-\\s*(?P<episode>\\d+)"
+        )
+        self.patterns_edit.setMinimumHeight(110)
+        mv.addWidget(self.patterns_edit)
+        pat_note = QLabel(
+            "Named groups: title, year, season, episode, episode_title. "
+            "Tried before the built-in patterns."
+        )
+        pat_note.setWordWrap(True)
+        pat_note.setStyleSheet("color:#6B7280; font-size:11px;")
+        mv.addWidget(pat_note)
+
+        mv.addWidget(self._hsep())
+        self.anidb_check = QCheckBox("Use AniDB for anime metadata (when available)")
+        self.anidb_check.setStyleSheet("color:#9CA3AF; font-size:12px;")
+        mv.addWidget(self.anidb_check)
+        anidb_grid = QVBoxLayout(); anidb_grid.setSpacing(8)
+        self.anidb_client = self._key_row(anidb_grid, "AniDB client name", "SortIQ")
+        self.anidb_clientver = self._key_row(anidb_grid, "AniDB client version", "13")
+        self.anidb_user = self._key_row(anidb_grid, "AniDB username (optional)", "")
+        self.anidb_pass = self._key_row(anidb_grid, "AniDB password (optional)", "", password=True)
+        mv.addLayout(anidb_grid)
+        mv.addStretch(1)
+        tabs.addTab(match_widget, "\U0001f9e0  Matching")
+
         # ── About tab ─────────────────────────────────────────────────────────
         about_widget = QWidget()
         av = QVBoxLayout(about_widget)
@@ -583,7 +695,7 @@ class SettingsDialog(QDialog):
         app_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
         av.addWidget(app_name)
 
-        version_lbl = QLabel("v1.3  —  The open-source FileBot alternative")
+        version_lbl = QLabel(f"v{app_version()}  —  The open-source FileBot alternative")
         version_lbl.setStyleSheet("color: #6B7280; font-size: 13px; border: none;")
         version_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         av.addWidget(version_lbl)
@@ -666,9 +778,28 @@ class SettingsDialog(QDialog):
 
         outer.addWidget(tabs)
 
+    @staticmethod
+    def _hsep():
+        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("color:#252A38;")
+        return sep
+
+    @staticmethod
+    def _key_row(layout, label_text, placeholder, password=False):
+        row = QHBoxLayout()
+        lbl = QLabel(label_text)
+        lbl.setStyleSheet("color:#9CA3AF; font-size:12px; min-width:180px;")
+        field = QLineEdit(); field.setPlaceholderText(placeholder)
+        if password:
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+        row.addWidget(lbl); row.addWidget(field)
+        layout.addLayout(row)
+        return field
+
     def _toggle_echo(self, show):
         m = QLineEdit.EchoMode.Normal if show else QLineEdit.EchoMode.Password
-        for f in (self.tmdb_field, self.tvdb_field, self.osub_field, self.fanart_field):
+        for f in (self.tmdb_field, self.tvdb_field, self.osub_field,
+                  self.fanart_field, self.anidb_pass):
             f.setEchoMode(m)
 
     def _load(self):
@@ -677,18 +808,68 @@ class SettingsDialog(QDialog):
         self.tvdb_field.setText(s.get("tvdb_api_key",""))
         self.osub_field.setText(s.get("opensubtitles_api_key",""))
         self.fanart_field.setText(s.get("fanart_api_key",""))
+        self.language_combo.setCurrentText(s.get("language", "en") or "en")
+        patterns = s.get("custom_patterns") or []
+        self.patterns_edit.setText("\n".join(
+            f"{p.get('name', '')}: {p.get('pattern', '')}" for p in patterns
+        ))
+        self.anidb_check.setChecked(bool(s.get("anidb_enabled", False)))
+        self.anidb_client.setText(s.get("anidb_client", "") or "SortIQ")
+        self.anidb_clientver.setText(str(s.get("anidb_clientver", "") or "13"))
+        self.anidb_user.setText(s.get("anidb_username", ""))
+        self.anidb_pass.setText(s.get("anidb_password", ""))
 
     def _save(self):
+        patterns = []
+        for line in self.patterns_edit.toPlainText().splitlines():
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            name, pattern = line.split(":", 1)
+            name, pattern = name.strip(), pattern.strip()
+            if not name or not pattern:
+                continue
+            try:
+                compiled = re.compile(pattern)
+            except re.error as exc:
+                QMessageBox.warning(self, "Invalid Pattern",
+                                    f"Pattern '{name}' is not valid regex:\n{exc}")
+                return
+            if not compiled.groupindex:
+                QMessageBox.warning(
+                    self, "Invalid Pattern",
+                    f"Pattern '{name}' has no named groups. Use (?P<title>...), "
+                    "(?P<season>...), (?P<episode>...) etc."
+                )
+                return
+            patterns.append({"name": name, "pattern": pattern})
+
         s = load_settings()
         s["tmdb_api_key"]          = self.tmdb_field.text().strip()
         s["tvdb_api_key"]          = self.tvdb_field.text().strip()
         s["opensubtitles_api_key"] = self.osub_field.text().strip()
         s["fanart_api_key"]        = self.fanart_field.text().strip()
+        s["language"]              = self.language_combo.currentText()
+        s["custom_patterns"]       = patterns
+        s["anidb_enabled"]         = self.anidb_check.isChecked()
+        s["anidb_client"]          = self.anidb_client.text().strip()
+        s["anidb_clientver"]       = self.anidb_clientver.text().strip()
+        s["anidb_username"]        = self.anidb_user.text().strip()
+        s["anidb_password"]        = self.anidb_pass.text().strip()
         save_settings(s)
         if s["tmdb_api_key"]:          os.environ["TMDB_API_KEY"]          = s["tmdb_api_key"]
         if s["tvdb_api_key"]:          os.environ["TVDB_API_KEY"]          = s["tvdb_api_key"]
         if s["opensubtitles_api_key"]: os.environ["OPENSUBTITLES_API_KEY"] = s["opensubtitles_api_key"]
         if s["fanart_api_key"]:        os.environ["FANART_API_KEY"]        = s["fanart_api_key"]
+        os.environ["SORTIQ_LANGUAGE"] = s["language"]
+        for _k, _env in [("anidb_client", "ANIDB_CLIENT"),
+                         ("anidb_clientver", "ANIDB_CLIENTVER"),
+                         ("anidb_username", "ANIDB_USERNAME"),
+                         ("anidb_password", "ANIDB_PASSWORD")]:
+            if s.get(_k):
+                os.environ[_env] = str(s[_k])
+        if s.get("custom_patterns"):
+            os.environ["SORTIQ_CUSTOM_PATTERNS"] = json.dumps(s["custom_patterns"])
         self.accept()
 
 
@@ -753,7 +934,8 @@ class JobPollerThread(QThread):
         import json as _json
         while self._running:
             try:
-                with urllib.request.urlopen(f"{self._api_base}/jobs", timeout=3) as r:
+                req = urllib.request.Request(f"{self._api_base}/jobs", headers=api_headers())
+                with urllib.request.urlopen(req, timeout=3) as r:
                     self.jobs_updated.emit(_json.loads(r.read()))
             except Exception as e:
                 self.error.emit(str(e))
@@ -950,7 +1132,8 @@ class BatchJobsDialog(QDialog):
     def _refresh(self):
         try:
             import urllib.request, json as _json
-            with urllib.request.urlopen(f"{self._api_base}/jobs", timeout=3) as r:
+            req = urllib.request.Request(f"{self._api_base}/jobs", headers=api_headers())
+            with urllib.request.urlopen(req, timeout=3) as r:
                 self._on_jobs_updated(_json.loads(r.read()))
         except Exception as e:
             self._statusbar.setText(f"  Refresh failed: {e}")
@@ -1005,7 +1188,9 @@ class BatchJobsDialog(QDialog):
         # Fetch detail log
         try:
             import urllib.request, json as _json
-            with urllib.request.urlopen(f"{self._api_base}/jobs/{self._selected_job_id}", timeout=3) as r:
+            req = urllib.request.Request(
+                f"{self._api_base}/jobs/{self._selected_job_id}", headers=api_headers())
+            with urllib.request.urlopen(req, timeout=3) as r:
                 detail = _json.loads(r.read())
             log_lines = detail.get("log", [])
             self._job_log.setPlainText("\n".join(log_lines))
@@ -1049,7 +1234,7 @@ class BatchJobsDialog(QDialog):
             data = _json.dumps(payload).encode()
             req  = urllib.request.Request(f"{self._api_base}/jobs",
                                           data=data, method="POST",
-                                          headers={"Content-Type": "application/json"})
+                                          headers={"Content-Type": "application/json", **api_headers()})
             with urllib.request.urlopen(req, timeout=10) as r:
                 job = _json.loads(r.read())
             self._statusbar.setText(f"  Job submitted: {job['job_id']}")
@@ -1063,7 +1248,7 @@ class BatchJobsDialog(QDialog):
             import urllib.request
             req = urllib.request.Request(
                 f"{self._api_base}/jobs/{self._selected_job_id}/cancel",
-                method="POST", data=b""
+                method="POST", data=b"", headers=api_headers()
             )
             urllib.request.urlopen(req, timeout=5)
             self._statusbar.setText(f"  Cancelled: {self._selected_job_id[:8]}…")
@@ -1077,7 +1262,7 @@ class BatchJobsDialog(QDialog):
             import urllib.request
             req = urllib.request.Request(
                 f"{self._api_base}/jobs/{self._selected_job_id}",
-                method="DELETE"
+                method="DELETE", headers=api_headers()
             )
             urllib.request.urlopen(req, timeout=5)
             self._selected_job_id = ""
@@ -1137,7 +1322,10 @@ class DuplicateFinderDialog(QDialog):
         browse.setFixedWidth(80)
         browse.clicked.connect(self._browse)
         self._mode_combo = QComboBox()
-        self._mode_combo.addItems(["Exact duplicates (hash)", "Probable duplicates (size ±5%)"])
+        self._mode_combo.addItems([
+            "Exact duplicates (full-file hash)",
+            "Probable duplicates (title, metadata and size)",
+        ])
         self._mode_combo.setFixedWidth(220)
         scan_btn = QPushButton("▶  Scan")
         scan_btn.setObjectName("rename")
@@ -3090,8 +3278,10 @@ class SortIQApp(QMainWindow):
 
         self.progress_bar.setVisible(True); self.progress_bar.setValue(0)
         self.rename_btn.setEnabled(False); self.match_btn.setEnabled(False)
-        # Record history position so "Undo Batch" can revert all ops in this run
+        # Snapshot the operations of this run so "Undo Batch" can revert exactly
+        # those operations, even if one of them later fails.
         self._batch_start_op_idx = self.history.current_index
+        self._batch_ops = []
 
         conflict_map = {"Skip (keep existing)": "skip", "Overwrite": "overwrite", "Rename with suffix": "suffix"}
         on_conflict = conflict_map.get(self.conflict_combo.currentText(), "skip")
@@ -3114,8 +3304,18 @@ class SortIQApp(QMainWindow):
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
 
-    def _on_op_complete(self, orig, new, mi):
-        self.history.add_operation(orig, new, mi); self._update_undo_redo()
+    def _on_op_complete(self, orig, new, mi, operation="move"):
+        self.history.add_operation(orig, new, mi, operation=operation)
+        self._update_undo_redo()
+        # Snapshot for batch undo (key is stable even if history is trimmed).
+        if not hasattr(self, '_batch_ops'):
+            self._batch_ops = []
+        self._batch_ops.append({
+            "timestamp": self.history.history[-1].get("timestamp"),
+            "original_path": orig,
+            "new_path": new,
+            "operation": operation,
+        })
         # Track rename destinations so "Show in folder" can open the output folder
         if not hasattr(self, '_rename_dests'):
             self._rename_dests = {}
@@ -3129,12 +3329,8 @@ class SortIQApp(QMainWindow):
             QMessageBox.critical(self, "Rename Error", msg)
             return
 
-        # Enable Undo Batch if any ops were recorded in this run
-        if self._batch_start_op_idx is not None:
-            ops_this_batch = self.history.current_index - self._batch_start_op_idx
-        else:
-            ops_this_batch = 0
-        self.undo_batch_btn.setEnabled(ops_this_batch > 0)
+        # Enable Undo Batch if any ops were recorded in this run.
+        self.undo_batch_btn.setEnabled(bool(getattr(self, "_batch_ops", [])))
 
         # Offer Sonarr/Radarr library refresh if configured and not a dry run
         if not self.dry_run_check.isChecked() and ok:
@@ -3176,70 +3372,106 @@ class SortIQApp(QMainWindow):
         self.undo_btn.setEnabled(self.history.can_undo())
         self.redo_btn.setEnabled(self.history.can_redo())
 
-    def undo_rename(self):
-        op = self.history.undo()
-        if not op: return
+    # ── Undo / Redo helpers ────────────────────────────────────────
+    @staticmethod
+    def _op_key(op):
+        return (op.get("timestamp"), op.get("original_path"), op.get("new_path"))
+
+    def _find_op_index(self, op):
+        key = self._op_key(op)
+        for i, candidate in enumerate(self.history.history):
+            if self._op_key(candidate) == key:
+                return i
+        return None
+
+    def _reverse_operation(self, op):
+        """Undo one operation. Copy-mode removes the copy; move-mode moves back."""
         src, dst = op['new_path'], op['original_path']
-        if not os.path.exists(src):
-            # File was already moved or is missing — revert index so undo stays consistent
-            self.history.revert_undo()
-            QMessageBox.warning(self, "Undo Failed", f"File not found:\n{src}")
+        operation = op.get('operation', 'move')
+        if not os.path.lexists(src):
+            raise FileNotFoundError(src)
+        if os.path.abspath(src) == os.path.abspath(dst):
+            return
+        # Never silently destroy a file that now exists at the original path.
+        if os.path.lexists(dst):
+            raise FileExistsError(dst)
+        if operation == 'copy':
+            os.unlink(src)
+        else:
+            shutil.move(src, dst)
+
+    def _apply_operation(self, op):
+        """Redo one operation."""
+        src, dst = op['original_path'], op['new_path']
+        operation = op.get('operation', 'move')
+        if not os.path.lexists(src):
+            raise FileNotFoundError(src)
+        if os.path.abspath(src) == os.path.abspath(dst):
+            return
+        if os.path.lexists(dst):
+            raise FileExistsError(dst)
+        if operation == 'copy':
+            shutil.copy2(src, dst)
+        else:
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(src, dst)
+
+    def undo_rename(self):
+        idx = self.history.current_index
+        op = self.history.undo()
+        if not op:
             return
         try:
-            shutil.move(src, dst)
-            self._log(f"\u21a9  Undone: {os.path.basename(src)}")
+            self._reverse_operation(op)
+            self._log(f"\u21a9  Undone: {os.path.basename(op['new_path'])}")
         except Exception as e:
-            # Revert index — operation did not complete
-            self.history.revert_undo()
-            QMessageBox.critical(self, "Error", f"Undo failed: {e}")
+            self.history.set_current_index(idx)
+            QMessageBox.warning(self, "Undo Failed", f"{e}\n\nNo files were changed.")
         self._update_undo_redo()
 
     def redo_rename(self):
+        idx = self.history.current_index
         op = self.history.redo()
-        if not op: return
-        src, dst = op['original_path'], op['new_path']
-        if not os.path.exists(src):
-            # Revert index — source is gone
-            self.history.revert_redo()
-            QMessageBox.warning(self, "Redo Failed", f"Source no longer exists:\n{src}")
+        if not op:
             return
         try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(src, dst)
-            self._log(f"\u21aa  Redone: {os.path.basename(dst)}")
+            self._apply_operation(op)
+            self._log(f"\u21aa  Redone: {os.path.basename(op['new_path'])}")
         except Exception as e:
-            # Revert index — operation did not complete
-            self.history.revert_redo()
-            QMessageBox.critical(self, "Error", f"Redo failed: {e}")
+            self.history.set_current_index(idx)
+            QMessageBox.warning(self, "Redo Failed", f"{e}\n\nNo files were changed.")
         self._update_undo_redo()
 
     def undo_batch(self):
-        """Undo all rename operations performed in the last Rename run."""
-        target_idx = getattr(self, '_batch_start_op_idx', None)
-        if target_idx is None or self.history.current_index <= target_idx:
+        """Undo exactly the operations recorded by the last Rename run."""
+        ops = list(getattr(self, '_batch_ops', []))
+        if not ops:
             self.undo_batch_btn.setEnabled(False)
             return
-        ops_to_undo = self.history.current_index - target_idx
         failed = 0
-        for _ in range(ops_to_undo):
-            op = self.history.undo()
-            if not op:
-                break
-            src, dst = op['new_path'], op['original_path']
-            if not os.path.exists(src):
-                self.history.revert_undo()
+        for op in reversed(ops):
+            idx = self._find_op_index(op)
+            if idx is None:
                 failed += 1
                 continue
+            self.history.set_current_index(idx)
             try:
-                shutil.move(src, dst)
-                self._log(f"\u21a9  Batch undo: {os.path.basename(src)}")
+                self._reverse_operation(op)
+                self.history.set_current_index(idx - 1)
+                self._log(f"\u21a9  Batch undo: {os.path.basename(op['new_path'])}")
             except Exception as e:
-                self.history.revert_undo()
-                self._log(f"\u26a0  Batch undo failed: {os.path.basename(src)} — {e}")
+                # Leave the cursor on the failed op (still pending) but carry on
+                # with earlier operations instead of retrying the same one.
                 failed += 1
+                self._log(f"\u26a0  Batch undo failed: {os.path.basename(op['new_path'])} \u2014 {e}")
+        self._batch_ops = []
         self._update_undo_redo()
         self.undo_batch_btn.setEnabled(False)
-        self._log(f"\u2713  Batch undo complete ({ops_to_undo - failed} reversed{', ' + str(failed) + ' failed' if failed else ''})")
+        self._log(
+            f"\u2713  Batch undo complete ({len(ops) - failed} reversed"
+            + (f", {failed} failed" if failed else "")
+            + ")"
+        )
 
     # ── Log export ────────────────────────────────────────────────
     def _export_log(self):
@@ -3270,32 +3502,52 @@ class SortIQApp(QMainWindow):
             return
         scheme = self.naming_scheme_input.text().strip() or "{n} ({y})"
 
-        # First pass: generate all new names
+        unknown = validate_scheme(scheme)
+        if unknown:
+            self.naming_scheme_input.setStyleSheet(
+                "border: 1px solid #EF4444; color: #E8EAF0; background: #11141D;"
+            )
+            tip = "Unknown token(s): " + ", ".join(unknown)
+            self.naming_scheme_input.setToolTip(tip)
+            if getattr(self, "_last_invalid_tokens", None) != tuple(unknown):
+                self._log(f"\u26a0  {tip}")
+                self._last_invalid_tokens = tuple(unknown)
+        else:
+            self.naming_scheme_input.setStyleSheet("")
+            self.naming_scheme_input.setToolTip("")
+            self._last_invalid_tokens = None
+
+        # First pass: generate all new names and resolve their real destinations
         new_names = []
+        dests = []
+        out_dir = self.output_dir_input.text().strip() or None
         for fp, mi in zip(self.files, self.matches):
+            nn = None
+            dest = None
             if mi:
                 try:
                     nn = self.renamer.generate_new_name(fp, mi, scheme)
+                    base = Path(out_dir) if out_dir else Path(fp).parent
+                    dest = build_destination(base, nn)
                 except Exception:
-                    nn = None
-            else:
-                nn = None
+                    nn, dest = None, None
             new_names.append(nn)
+            dests.append(dest)
 
-        # Detect conflicts: same output name from different source files
+        # Detect conflicts on the resolved destination, not just the name.
         from collections import Counter
-        name_counts = Counter(n for n in new_names if n)
-        conflicts = {n for n, c in name_counts.items() if c > 1}
+        dest_counts = Counter(str(d) for d in dests if d is not None)
+        conflicts = {d for d, count in dest_counts.items() if count > 1}
 
         # Second pass: update list items with colour coding
-        for idx, (nn, item_) in enumerate(zip(new_names, [
+        for idx, (nn, dest, item_) in enumerate(zip(new_names, dests, [
                 self.new_names_list.item(i) for i in range(self.new_names_list.count())])):
             if item_ is None: continue
             if nn is None: continue
             item_.setText(nn)
-            if nn in conflicts:
+            if dest is not None and str(dest) in conflicts:
                 item_.setForeground(QColor(C_AMBER))
-                item_.setToolTip("⚠ Rename conflict: another file will produce the same output name")
+                item_.setToolTip("⚠ Rename conflict: another file will produce the same output path")
             else:
                 item_.setForeground(QColor(C_TEXT))
                 item_.setToolTip("")
@@ -3306,6 +3558,11 @@ class SortIQApp(QMainWindow):
     def save_current_preset(self):
         scheme = self.naming_scheme_input.text().strip()
         if not scheme: QMessageBox.warning(self,"Empty Scheme","Enter a naming scheme first."); return
+        unknown = validate_scheme(scheme)
+        if unknown:
+            QMessageBox.warning(self, "Unknown Tokens",
+                                "Fix unknown token(s) before saving: " + ", ".join(unknown))
+            return
         name,ok = QInputDialog.getText(self,"Save Preset","Preset name:")
         if ok and name:
             self.preset_manager.save_preset(name,scheme)

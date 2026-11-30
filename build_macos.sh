@@ -2,12 +2,13 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # SortIQ macOS build — arm64 native (Apple Silicon)
 #
-# Produces:  SortIQ-1.3-macOS.dmg
-# Runs on:   Apple Silicon natively; Intel Macs via Rosetta 2 (automatic)
+# Produces:  SortIQ-<VERSION>-macOS.dmg
+# Runs on:   Apple Silicon (arm64) natively. This artifact is arm64-only; Intel
+#            Macs cannot run it (Rosetta 2 translates x86_64 apps for Apple
+#            Silicon, not arm64 apps for Intel). Intel users can run from source.
 #
 # Note: universal2 (fat arm64+x86_64) is not used because pydantic_core and
 # several other pip wheels only ship single-arch arm64 binaries.
-# Rosetta 2 on Intel Macs handles arm64 apps transparently at near-native speed.
 #
 # Requirements:
 #   brew install create-dmg  (for the .dmg step)
@@ -16,14 +17,24 @@
 set -e
 
 APP_NAME="SortIQ"
-APP_VERSION="1.3"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "${SCRIPT_DIR}"
+VERSION_FILE="${SCRIPT_DIR}/VERSION"
+
+if [ ! -s "${VERSION_FILE}" ]; then
+    echo "ERROR: VERSION file missing or empty: ${VERSION_FILE}"
+    exit 1
+fi
+APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
+if [ -z "${APP_VERSION}" ]; then
+    echo "ERROR: VERSION file is empty: ${VERSION_FILE}"
+    exit 1
+fi
 
 HOST_ARCH=$(uname -m)
 echo "═══════════════════════════════════════════════════════════"
 echo "  Building ${APP_NAME} ${APP_VERSION} for macOS"
-echo "  Host: ${HOST_ARCH} — native arm64 (Intel via Rosetta 2)"
+echo "  Host: ${HOST_ARCH} — building arm64-only (Apple Silicon)"
 echo "═══════════════════════════════════════════════════════════"
 
 # ── 1. Install/verify dependencies ───────────────────────────────────────────
@@ -59,8 +70,8 @@ echo "[3/4] Running PyInstaller…"
 # Clean previous build
 rm -rf build/SortIQ dist/SortIQ.app
 
-# target_arch="universal2" is set inside sortiq.spec — do NOT pass --target-arch
-# on the command line when using a .spec file (PyInstaller rejects it).
+# Do NOT pass --target-arch when using a .spec file (PyInstaller rejects it).
+# This build is host-arch only; CI runs it on macos-14 (Apple Silicon/arm64).
 pyinstaller sortiq.spec --noconfirm --clean 2>&1 | tail -8
 
 APP_PATH="dist/SortIQ.app"
